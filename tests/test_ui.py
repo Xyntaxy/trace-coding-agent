@@ -1,5 +1,6 @@
 import json
 import threading
+from concurrent.futures import ThreadPoolExecutor
 from http.server import ThreadingHTTPServer
 from urllib.request import urlopen
 
@@ -130,6 +131,49 @@ def test_http_ui_serves_assets_and_state_api():
         with urlopen(base + "/api/state", timeout=2) as response:
             state = json.loads(response.read())
         assert state["session"]["id"] == "session-ui"
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join()
+
+
+def test_event_ids_remain_monotonic_after_retention_and_old_cursor_reports_gap():
+    app = AgentWebApp(FakeSession())
+    for i in range(605):
+        app.record_event(f"[STEP {i}]")
+    retained = app.events_after(0)
+    assert len(retained["events"]) == 500
+    assert [event["id"] for event in retained["events"]] == list(range(106, 606))
+    assert retained["gap"] is True
+    assert retained["oldest_available"] == 106
+    assert retained["latest_id"] == 605
+    assert [event["id"] for event in app.events_after(604)["events"]] == [605]
+    assert app.events_after(604)["gap"] is False
+
+
+def test_parallel_event_writers_and_future_cursor():
+    app = AgentWebApp(FakeSession())
+    with ThreadPoolExecutor(max_workers=12) as pool:
+        list(pool.map(lambda n: app.record_event(str(n)), range(950)))
+    ids = [event["id"] for event in app.events_after(0)["events"]]
+    assert ids == list(range(451, 951))
+    assert app.events_after(999)["cursor_ahead"] is True
+    assert app.events_after(950)["events"] == []
+
+
+def test_http_old_event_cursor_exposes_retention_gap():
+    app = AgentWebApp(FakeSession())
+    for n in range(502):
+        app.record_event(str(n))
+    server = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(app))
+    thread = threading.Thread(target=server.serve_forever)
+    thread.start()
+    try:
+        with urlopen(f"http://127.0.0.1:{server.server_port}/api/events?after=1", timeout=2) as response:
+            payload = json.loads(response.read())
+        assert payload["gap"] is True
+        assert payload["oldest_available"] == 3
+        assert payload["events"][-1]["id"] == 502
     finally:
         server.shutdown()
         server.server_close()

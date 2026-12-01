@@ -23,6 +23,7 @@ class AgentWebApp:
         self.lock = threading.Lock()
         self.event_lock = threading.Lock()
         self.events: list[dict[str, Any]] = []
+        self._next_event_id = 1
         self.running = False
         self._upstream_trace = session.trace
         session.trace = self.record_event
@@ -43,9 +44,10 @@ class AgentWebApp:
                 break
         with self.event_lock:
             self.events.append({
-                "id": len(self.events) + 1, "kind": kind, "message": message.strip(),
+                "id": self._next_event_id, "kind": kind, "message": message.strip(),
                 "timestamp": datetime.now(timezone.utc).isoformat(),
             })
+            self._next_event_id += 1
             if len(self.events) > 500:
                 self.events = self.events[-500:]
         self._upstream_trace(message)
@@ -100,8 +102,13 @@ class AgentWebApp:
 
     def events_after(self, event_id: int) -> dict[str, Any]:
         with self.event_lock:
-            events = [event for event in self.events if event["id"] > event_id]
-        return {"events": events, "running": self.running}
+            oldest = self.events[0]["id"] if self.events else self._next_event_id
+            latest = self._next_event_id - 1
+            cursor_ahead = event_id > latest
+            gap = event_id < oldest - 1
+            events = [event for event in self.events if event["id"] > event_id or cursor_ahead]
+        return {"events": events, "running": self.running, "gap": gap,
+                "cursor_ahead": cursor_ahead, "oldest_available": oldest, "latest_id": latest}
 
     def diff(self) -> dict[str, Any]:
         payload = json.loads(

@@ -4,6 +4,7 @@ const esc = value => String(value ?? '').replace(/[&<>"']/g, char => ({
 }[char]));
 let busy = false;
 let lastEventId = 0;
+let pollingEvents = false;
 let currentState = null;
 let selectedTurn = null;
 
@@ -98,6 +99,7 @@ function appendEvents(events) {
   if (!events.length) return;
   if ($('activity').querySelector('.empty')) $('activity').innerHTML = '';
   for (const event of events) {
+    if (event.id <= lastEventId) continue;
     lastEventId = Math.max(lastEventId, event.id);
     const node = document.createElement('div');
     node.className = `event ${event.kind}`;
@@ -108,12 +110,26 @@ function appendEvents(events) {
 }
 
 async function pollEvents() {
+  if (pollingEvents) return;
+  pollingEvents = true;
   try {
     const response = await fetch(`/api/events?after=${lastEventId}`);
     const data = await response.json();
+    if (data.cursor_ahead) {
+      lastEventId = data.oldest_available - 1;
+      $('activity').innerHTML = '';
+    }
+    if (data.gap || data.cursor_ahead) {
+      const notice = document.createElement('div');
+      notice.className = 'event runtime';
+      notice.textContent = data.gap
+        ? `部分历史事件已淘汰；从事件 ${data.oldest_available} 继续。`
+        : '事件流已重置；正在读取当前保留的事件。';
+      $('activity').appendChild(notice);
+    }
     appendEvents(data.events || []);
     if (busy) setRunning(data.running);
-  } catch (_) {}
+  } catch (_) {} finally { pollingEvents = false; }
 }
 
 async function load() {
