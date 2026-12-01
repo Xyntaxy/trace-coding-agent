@@ -10,6 +10,8 @@
 
 `AgentSession.send → ToolRouter.execute → RuntimeState.reconcile → RuntimeState.observe → AgentSession._finish_result`。`runtime.py` 的 `_verification_scope` 仅识别简单的 `pytest` 全量调用与 `compileall` 指定路径；拒绝管道、重定向和复合 shell 命令。无目标的 pytest 被记为 `workspace_tests`，明确指定文件的 compileall 是 `syntax`，指定测试文件的 pytest 是 `targeted_tests`，无法推断其覆盖的业务文件，不解除待验证状态。`verified` 表示**记录的改动均有成功的、未失效的受支持检查证据**，不保证业务需求正确；语法通过也不等于单元测试或任务级验收。`verification_evidence` 给出命令、范围、文件和哈希，报告只显示仍有效的证据。
 
+Web 报告把字段标注为“文件检查状态（不代表任务验收）”，并展示当前证据的检查类型、文件和命令；部分完成时显示 `partial` 对应的中文状态。
+
 其他命令，包括 `echo pytest`、任意 Python 脚本或含 shell 连接符的组合，不能清除待验证状态。若执行前后发现命令修改文件，即便以 0 退出，文件也待重新检查。检查失败保持 `failed`，后续编辑使失败状态变为待验证，重新检查成功后才成为 `verified`。部分文件完成检查为 `partial`。
 
 ## 最小可运行示例

@@ -12,6 +12,7 @@
 | 新增事件边界测试，修复前 | `python -m pytest -q tests/test_ui.py -k 'retention or parallel_event' --basetemp .pytest-tmp\before-events --tb=line` | 2 failed，4 deselected；第 501 条后 ID 重复 |
 | 事件修复后 | `python -m pytest -q tests/test_ui.py --basetemp .pytest-tmp\events-final --tb=short` | 6 passed in 2.18s（当时 HTTP 旧游标测试尚未加入） |
 | 全部修复和 HTTP 边界测试后 | `python -m pytest -q --basetemp .pytest-tmp\round2-all --tb=short` | 66 passed in 7.14s |
+| Web 检查范围展示后再次复核 | `node --check src/trace_agent/web/app.js`；`python -m pytest -q --basetemp .pytest-tmp\round2-ui-final --tb=short` | JS 语法检查退出码 0；66 passed in 7.93s |
 
 本轮新增测试 13 项（Runtime 10，Web 3），没有 SQLite 表结构迁移。文件快照逐工具扫描的性能、不同进程的隔离、事件重启后续号与任务级验收未被上述结果证明。修改文件与知识说明分别见 `src/trace_agent/runtime.py`、`session.py`、`ui.py`、`web/app.js`、`tests/test_runtime_correctness.py`、`tests/test_ui.py` 和 `docs/learning/` 下三份新文档。
 
