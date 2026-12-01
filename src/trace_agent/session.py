@@ -46,8 +46,22 @@ class AgentSession:
         self.last_report: TaskReport | None = None
         self.report_history: list[TaskReport] = []
         self._cancel_requested = threading.Event()
+        self._send_lock = threading.Lock()
+        self.runtime = RuntimeState()
+        self._turn_changes: set[str] = set()
+        self._workspace = getattr(getattr(router, "runtime", None), "workspace", None)
+        initial, error = RuntimeState.workspace_snapshot(self._workspace)
+        self.runtime.reconcile(initial, error)
 
     def send(self, task: str) -> AgentResult:
+        if not self._send_lock.acquire(blocking=False):
+            raise RuntimeError("agent session already has a running turn")
+        try:
+            return self._send(task)
+        finally:
+            self._send_lock.release()
+
+    def _send(self, task: str) -> AgentResult:
         if self.closed:
             raise RuntimeError("agent session is closed")
         if not task.strip():
@@ -59,7 +73,10 @@ class AgentSession:
         executions: list[ToolExecution] = []
         retrieved_memories: list[str] = []
         memory_evidence: list[dict[str, Any]] = []
-        runtime = RuntimeState()
+        runtime = self.runtime
+        self._turn_changes = set()
+        current, error = RuntimeState.workspace_snapshot(self._workspace)
+        self._turn_changes.update(runtime.reconcile(current, error))
         memory_context = ""
         if self.memory:
             self.memory.begin_task(task)
@@ -154,11 +171,16 @@ class AgentSession:
                     )
                 tool_started_at = utc_timestamp()
                 tool_started = perf_counter()
+                before, before_error = RuntimeState.workspace_snapshot(self._workspace)
+                self._turn_changes.update(runtime.reconcile(before, before_error, step))
                 result = self.router.execute(call.function.name, call.function.arguments)
+                after, after_error = RuntimeState.workspace_snapshot(self._workspace)
+                changed_paths = runtime.reconcile(after, after_error, step)
+                self._turn_changes.update(changed_paths)
                 duration_ms = round((perf_counter() - tool_started) * 1000, 3)
                 tool_finished_at = utc_timestamp()
                 result = runtime.observe(
-                    step, call.function.name, call.function.arguments, result
+                    step, call.function.name, call.function.arguments, result, changed_paths
                 )
                 executions.append(
                     self._tool_execution(
@@ -236,16 +258,20 @@ class AgentSession:
         cancelled: bool = False,
         error: str | None = None,
     ) -> AgentResult:
+        current, error_snapshot = RuntimeState.workspace_snapshot(self._workspace)
+        self._turn_changes.update(self.runtime.reconcile(current, error_snapshot, steps))
         changed_files = tuple(
             dict.fromkeys(
-                item.result["path"]
+                path
                 for item in executions
-                if item.ok
-                and item.name in {"write_file", "replace_text"}
-                and item.result.get("changed", True)
-                and item.result.get("path")
+                for path in (
+                    [item.result["path"]] if item.ok and item.name in {"write_file", "replace_text"}
+                    and item.result.get("changed", True) and item.result.get("path") else []
+                )
             )
         )
+        # Include command-side writes, deletions and renames observed during this turn.
+        changed_files = tuple(dict.fromkeys((*changed_files, *sorted(self._turn_changes))))
         verification_commands = tuple(
             item.result["command"]
             for item in executions
@@ -254,21 +280,7 @@ class AgentSession:
             and item.result.get("exit_code") == 0
             and RuntimeState._is_verification_command(str(item.result.get("command", "")))
         )
-        failed_verification = any(
-            item.ok
-            and item.name == "run_command"
-            and item.result.get("exit_code") not in {None, 0}
-            and RuntimeState._is_verification_command(str(item.result.get("command", "")))
-            for item in executions
-        )
-        if not changed_files:
-            verification_status = "not_required"
-        elif verification_commands:
-            verification_status = "verified"
-        elif failed_verification:
-            verification_status = "failed"
-        else:
-            verification_status = "unverified"
+        verification_status = self.runtime.verification_status
         report = TaskReport(
             session_id=self.session_id,
             turn=self.turn_count,
@@ -284,6 +296,14 @@ class AgentSession:
             retrieved_memories=tuple(retrieved_memories),
             memory_evidence=tuple(memory_evidence),
             verification_status=verification_status,
+            verification_evidence=tuple(
+                {**item, "files": active, "hashes": {p: item["hashes"].get(p) for p in active}}
+                for item in self.runtime.evidence
+                if (active := [p for p in item["files"]
+                               if p in self.runtime.verified_files
+                               and (self.runtime.snapshot is None
+                                    or self.runtime.snapshot.get(p) == item["hashes"].get(p))])
+            ),
             error=error,
         )
         self.last_report = report
