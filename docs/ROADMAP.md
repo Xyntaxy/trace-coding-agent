@@ -1,5 +1,9 @@
 # TraceAgent 路线图
 
+## 第二轮进度（2026-12-02）
+
+P0.2 中 R2–R5 已完成验证证据失效、跨轮状态延续与事件编号修复，并加入 13 项回归测试；完整套件为 66 passed。R6 的取消时补齐未执行工具调用、R1/R7 的工具与权限问题仍在后续计划，不能把 P0.2 整体标成全部完成。当前 `verified` 不等于任务级正确。下一轮优先设计 Runtime 任务状态机、步骤/工具/时间/Token 执行预算和取消时的工具调用闭合，先用 Mock 固定失败场景，随后再考虑 SQLite checkpoint。详见 [验证门禁](learning/VERIFICATION_GATE.md)、[会话状态](learning/SESSION_AND_RUN_STATE.md)、[事件流](learning/EVENT_STREAM.md)。
+
 更新：2026-12-02。本轮范围是审查、基线、设计和一个 P0 Provider 模块。后续按模块建小分支，每项交付代码、测试、运行记录和中文学习文档，避免一次合并全部平台能力。
 
 | 阶段 | 范围 | 验收标准 | 状态/依赖 |

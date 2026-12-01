@@ -1,5 +1,20 @@
 # 本轮运行记录
 
+## P0 第二轮运行记录（2026-12-02）
+
+分支：先在 `feat/p0-mock-provider` 提交 `bc169cc`，随后切到 `fix/p0-runtime-correctness`。全部为本地提交；没有推送或真实付费模型调用。上一轮待提交内容经检查，无真实 API Key 或第三方参考项目源码。
+
+| 阶段 | 命令（工作目录 `D:/Desktop/TraceAgent`） | 实际结果 |
+|---|---|---|
+| 原基线复核 | `python -m pytest -q --basetemp .pytest-tmp\round2-baseline-confirm --tb=short` | 53 passed in 5.66s |
+| 新增七项 Runtime 回归测试，修复前 | `python -m pytest -q tests/test_runtime_correctness.py --basetemp .pytest-tmp\before-gate --tb=line` | 6 failed、1 passed；旧实现错误报告 verified、丢失跨轮状态 |
+| 门禁及会话修复后 | `python -m pytest -q tests/test_runtime_correctness.py tests/test_session.py tests/test_agent.py tests/test_mock_provider.py --basetemp .pytest-tmp\gate-final --tb=short` | 31 passed in 4.51s |
+| 新增事件边界测试，修复前 | `python -m pytest -q tests/test_ui.py -k 'retention or parallel_event' --basetemp .pytest-tmp\before-events --tb=line` | 2 failed，4 deselected；第 501 条后 ID 重复 |
+| 事件修复后 | `python -m pytest -q tests/test_ui.py --basetemp .pytest-tmp\events-final --tb=short` | 6 passed in 2.18s（当时 HTTP 旧游标测试尚未加入） |
+| 全部修复和 HTTP 边界测试后 | `python -m pytest -q --basetemp .pytest-tmp\round2-all --tb=short` | 66 passed in 7.14s |
+
+本轮新增测试 13 项（Runtime 10，Web 3），没有 SQLite 表结构迁移。文件快照逐工具扫描的性能、不同进程的隔离、事件重启后续号与任务级验收未被上述结果证明。修改文件与知识说明分别见 `src/trace_agent/runtime.py`、`session.py`、`ui.py`、`web/app.js`、`tests/test_runtime_correctness.py`、`tests/test_ui.py` 和 `docs/learning/` 下三份新文档。
+
 日期：2026-12-02。所有模型路径为本地 Fake/Mock 或 httpx.MockTransport；未进行付费 API 推理。本轮未执行容器、远端部署、数据库迁移或推送。引用的第三方测试结果只限下列文件。
 
 ## 1. 主项目

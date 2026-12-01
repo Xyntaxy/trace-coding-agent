@@ -1,5 +1,9 @@
 # TraceAgent 增量架构设计
 
+## 第二轮已落实的运行约束
+
+`RuntimeState` 现在在 `AgentSession` 生命周期内保存，不随 `send` 的轮次结束重置。文件内容哈希快照为待验证文件与检查证据建立关联；检查作用域记为 `syntax`、`workspace_tests` 或保守的 `targeted_tests`。报告的 `verification_evidence` 保留仍与当前文件匹配的命令、文件及哈希。`verified` 是检查证据状态，不代表需求验收。不同 Session 不共享内存状态；同一 Session 并发 `send` 被拒绝。`AgentWebApp` 在实例生命周期内单调分配事件 ID，返回 `gap` 和最老可用 ID，便于后续换成持久事件存储。上述进程内状态在重启后不恢复；现有 SQLite schema 不变。后续设计仍需 Checkpoint、工作区跨进程锁和明确的任务验收标准。
+
 ## 边界与原则
 
 以现有 `trace_agent` 包为核心。保留 `AgentSession` 的执行语义、`RuntimeState` 的 Verification Gate 和 `MemoryService` 的来源图。新能力先提供协议与适配器，保持 CLI/UI 使用同一核心。当前分支落地统一 Provider 消息契约和确定性 Mock，其他能力为设计，不代表已实现。选型证据见 [源码对照](../analysis/REFERENCE_COMPARISON.md)，待修缺陷见 [审查表](../analysis/CURRENT_AUDIT.md)。
