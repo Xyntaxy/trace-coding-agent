@@ -3,12 +3,14 @@ from __future__ import annotations
 import json
 import threading
 import uuid
+from dataclasses import asdict
 from time import perf_counter
 from typing import Any, Callable
 
 from .acceptance import ContractRun, TaskContract, fingerprint
 from .context import ContextBudget, ContextError, RecallCandidate, build_context
-from .observations import ObservationStore
+from .observations import ObservationStore, capacity_setting, compact
+from .memory.retriever import assess
 from .llm import ModelClient, ModelUsage
 from .runtime import (
     AgentMemory,
@@ -47,6 +49,11 @@ class AgentSession:
         self.max_steps = max_steps
         self.trace = trace
         self.memory = memory
+        if hasattr(memory, 'read_source'):
+            memory.observations = self.observations
+            self.observations.source_reader = memory.read_source
+        self.max_history_turns = capacity_setting('TRACE_HISTORY_MAX_TURNS', 1024)
+        self._retrieval_trace = {}
         self.session_id = session_id or f"session-{uuid.uuid4().hex[:12]}"
         self.messages: list[dict[str, Any]] = [
             {"role": "system", "content": system_prompt()},
@@ -76,6 +83,8 @@ class AgentSession:
     def _send(self, task: str, contract: TaskContract | None) -> AgentResult:
         if self.closed:
             raise RuntimeError("agent session is closed")
+        if len(self.report_history) >= self.max_history_turns:
+            raise RuntimeError('session history capacity reached; start another session (history retained)')
         if not task.strip():
             raise ValueError("task must not be empty")
 
@@ -102,9 +111,15 @@ class AgentSession:
             self._contract_run = None
         run = self._contract_run
         self._context_steps = []
+        contract_id = fingerprint(asdict(run.contract)) if run else None
+        self._retrieval_trace = {}
+        recalled = []
         if self.memory:
             self.memory.begin_task(task)
-            recalled = self.memory.retrieve(task)
+            if hasattr(self.memory, 'retrieve_with_trace'):
+                recalled, self._retrieval_trace = self.memory.retrieve_with_trace(task, snapshot=current, contract=contract_id)
+            else:
+                recalled = self.memory.retrieve(task)
             if recalled:
                 retrieved_memories = [item.as_context() for item in recalled]
                 memory_evidence = [
@@ -146,10 +161,17 @@ class AgentSession:
             if step > 1:
                 current, error = RuntimeState.workspace_snapshot(self._workspace)
                 self._turn_changes.update(runtime.reconcile(current, error, step))
+            excluded = {}
+            if step > 1 and self._retrieval_trace:
+                workspace_hash = fingerprint(current) if current is not None else None
+                for rank, item in enumerate(recalled):
+                    validity, _ = assess(item.node, item.trace, current, workspace_hash, contract_id)
+                    if validity != item.validity:
+                        excluded[rank] = validity
             try:
                 messages, manifest = build_context(
                     self.messages, user_index, contract_text, self._context_state(run),
-                    candidates, TOOL_SCHEMAS, self.context_budget, self.observations,
+                    candidates, TOOL_SCHEMAS, self.context_budget, self.observations, excluded=excluded,
                 )
             except ContextError as exc:
                 self._context_steps.append({**exc.manifest, "step": step})
@@ -456,6 +478,8 @@ class AgentSession:
             acceptance=acceptance,
             model_usage=tuple(self._turn_model_usage),
             context_steps=tuple(self._context_steps),
+            retrieval_trace=self._retrieval_trace,
+            workspace_fingerprint=fingerprint(current) if current is not None and not snapshot_error else None,
             verification_evidence=tuple(
                 {**item, "files": active, "hashes": {p: item["hashes"].get(p) for p in active}}
                 for item in self.runtime.evidence
@@ -474,6 +498,8 @@ class AgentSession:
                 finish_report(report)
         self.last_report = report
         self.report_history.append(report)
+        if len(self.report_history) == self.max_history_turns:
+            self.trace('[HISTORY CAPACITY] turn limit reached; session history retained')
         return AgentResult(
             answer=answer,
             steps=steps,
@@ -523,6 +549,17 @@ class AgentSession:
             finished_at=finished_at,
             duration_ms=duration_ms,
         )
+
+    def storage_report(self, *, audit=False):
+        result = dict(turns=len(self.report_history), max_turns=self.max_history_turns,
+                      messages_bytes=len(compact(self.messages).encode()),
+                      reports_bytes=sum(len(r.to_json(indent=None).encode()) for r in self.report_history),
+                      observation_bytes=self.observations.used_bytes, observation_limit=self.observations.max_bytes,
+                      pool_bytes=self.observations.pool_bytes(), pool_limit=self.observations.pool_limit)
+        if hasattr(self.memory, 'store'):
+            result['memory'] = self.memory.store.storage_report(self.memory.project_id, audit=audit)
+            result['memory']['warn_bytes'] = self.memory.warn_bytes
+        return result
 
     def clear_context(self) -> None:
         self.messages = [{"role": "system", "content": system_prompt()}]

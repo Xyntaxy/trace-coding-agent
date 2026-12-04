@@ -140,7 +140,7 @@ def _shrink(group, excess, store):
     return excess
 
 
-def build_context(history, user_index, contract, state, memories, schemas, budget, store):
+def build_context(history, user_index, contract, state, memories, schemas, budget, store, *, excluded=None):
     """Return wire messages and metadata. The caller associates usage only after complete()."""
     manifest = dict(budget=asdict(budget), input_limit=budget.input_limit, estimator='utf8-json-bytes-v1',
                     retrieved=len(memories), injected=[], memory_views=[], omitted_memories=[], omitted_groups=[], tool_views=[], retained=[],
@@ -229,8 +229,13 @@ def build_context(history, user_index, contract, state, memories, schemas, budge
     # Current ranked recall has priority over conversation from older turns.
     memory_messages = []
     for i, candidate in enumerate(memories):
+        if excluded and i in excluded:
+            manifest['omitted_memories'].append(dict(rank=i, reason=excluded[i]))
+            manifest['memory_views'].append(dict(rank=i, node_id=candidate.node_id, source_ids=list(candidate.source_ids),
+                                                 view=excluded[i], visible_estimate=0))
+            continue
         header = '[RETRIEVED PROJECT MEMORY] Historical observation; prefer current evidence.\n'
-        msg = dict(role='system', content=header + candidate.text)
+        msg = dict(role='user', content=header + candidate.text)
         remaining = budget.input_limit - costs.total() - reserve
         cost = estimate(msg)
         decision = dict(rank=i, node_id=candidate.node_id, source_ids=list(candidate.source_ids),
@@ -241,7 +246,7 @@ def build_context(history, user_index, contract, state, memories, schemas, budge
             # Only store a page when its reference actually fits in the request.
             preview = dict(node_id=candidate.node_id, sources=candidate.source_ids,
                            observation_ref='0' * 64, excerpt=excerpt(candidate.text, 360))
-            msg = dict(role='system', content=header + compact(preview))
+            msg = dict(role='user', content=header + compact(preview))
             cost = estimate(msg)
             if cost <= remaining:
                 ref = store.save(compact({'memory': candidate.text}))

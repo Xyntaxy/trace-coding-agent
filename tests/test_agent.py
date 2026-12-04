@@ -130,7 +130,8 @@ def test_agent_injects_and_records_memory():
 
     Agent(client, RecordingRouter(), trace=lambda _: None, memory=memory).run("Inspect")
 
-    assert client.received[0][1]["role"] == "system"
+    assert client.received[0][1]["role"] == "user"
+    assert all("Use pytest" not in m["content"] for m in client.received[0] if m["role"] == "system")
     assert "Use pytest" in client.received[0][1]["content"]
     assert ("call", 1, "list_files") in memory.events
     assert ("result", 1, "list_files", "l0:call") in memory.events

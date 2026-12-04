@@ -3,6 +3,7 @@ from __future__ import annotations
 import re
 from typing import Any
 
+from ..acceptance import fingerprint
 from .models import Entity, MemoryEdge, MemoryNode
 from .recorder import TaskTrace, utc_now
 from .store import SQLiteMemoryStore
@@ -54,20 +55,28 @@ class MemoryConsolidator:
                     },
                 )
                 self._link_entity(atomic, "File", path, "modified")
+                for kind, name in re.findall(r"^\+\s*(?:async\s+)?(class|def)\s+(\w+)", diff, re.MULTILINE):
+                    self._link_entity(atomic, "Class" if kind == "class" else "Function", name, "declares")
+                prior = self.store.previous_change(atomic, before_hash)
+                if prior and before_hash != after_hash:
+                    self._edge(atomic.node_id, prior, "SUPERSEDES", trace.task_id)
                 atomic_nodes.append(atomic)
 
             if tool_name == "run_command" and ok:
                 command = str(result.get("command", ""))
                 exit_code = result.get("exit_code")
                 commands.append((command, exit_code))
-                succeeded = exit_code == 0
+                succeeded = exit_code == 0 and not result.get("timed_out")
+                scope = {}
                 verified_hashes = None
                 if evidence is None:
                     verification = self._is_verification_command(command)
                 else:
-                    verified_hashes = {path: digest for item in evidence["verification_evidence"]
-                                       if item["command"] == command and item["step"] == metadata.get("step")
-                                       for path, digest in item["hashes"].items()}
+                    proofs = [item for item in evidence['verification_evidence'] if item['command'] == command
+                              and item['step'] == metadata.get('step') and item.get('valid', True)]
+                    verified_hashes = {p: h for item in proofs for p, h in item['hashes'].items()}
+                    if any(item.get('scope') == 'workspace_tests' for item in proofs):
+                        scope['workspace_fingerprint'] = evidence.get('workspace_fingerprint')
                     verification = bool(verified_hashes)
                 stdout = str(result.get("stdout", "")).strip()
                 stderr = str(result.get("stderr", "")).strip()
@@ -81,6 +90,8 @@ class MemoryConsolidator:
                     1.0,
                     {
                         "verified": succeeded,
+                        "evidence_kind": "command_observation" if succeeded else "failed_attempt",
+                        "hashes": verified_hashes or {}, **scope,
                         "command": command,
                         "exit_code": exit_code,
                         "verification_command": verification,
@@ -103,15 +114,16 @@ class MemoryConsolidator:
                             self.store.mark_verified(change.node_id)
 
                     project_memory = MemoryNode(
-                        node_id=f"l3:{trace.task_id}:test-command",
+                        node_id=f"l3:{atomic.node_id}:test-command",
                         project_id=trace.project_id,
                         task_id=trace.task_id,
                         layer="L3",
                         node_type="project_convention",
-                        content=f"Verified project test command: {command}",
+                        content=f"Previously observed project test command: {command}",
                         confidence=1.0,
                         created_at=utc_now(),
-                        metadata={"verified": True, "command": command},
+                        metadata={"verified": True, "command": command, "evidence_kind": "command_observation",
+                                  "hashes": verified_hashes or {}, **scope},
                     )
                     self.store.put_node(project_memory)
                     self._edge(project_memory.node_id, atomic.node_id, "DERIVED_FROM", trace.task_id)
@@ -132,6 +144,16 @@ class MemoryConsolidator:
 
         command_text = ", ".join(f"{cmd} (exit {code})" for cmd, code in commands) or "none"
         file_text = ", ".join(sorted(touched_files)) or "none"
+        provenance = dict(evidence_kind='task_history', hashes={n.metadata['path']: n.metadata['after_hash']
+                          for n in atomic_nodes if n.node_type == 'code_change' and n.metadata.get('after_hash')})
+        acceptance = (evidence or {}).get('acceptance', {})
+        attempts = acceptance.get('attempts', [])
+        if (status == 'completed' and acceptance.get('status') == 'accepted' and attempts
+                and attempts[-1].get('valid') and attempts[-1].get('passed')):
+            attempt = attempts[-1]
+            provenance.update(evidence_kind='contract_acceptance', workspace_fingerprint=attempt['fingerprint'],
+                              contract=fingerprint(acceptance['contract']), turn=attempt['turn'], step=attempt['step'],
+                              attempt=len(attempts), final_event=trace.event_ids[-1])
         episode = MemoryNode(
             node_id=f"l2:{trace.task_id}:episode",
             project_id=trace.project_id,
@@ -148,6 +170,7 @@ class MemoryConsolidator:
                 "verified": (evidence["acceptance"]["status"] == "accepted" if evidence is not None
                              else any(code == 0 for _, code in commands)),
                 "status": status,
+                **provenance,
                 "files": sorted(touched_files),
                 "commands": [{"command": cmd, "exit_code": code} for cmd, code in commands],
             },
@@ -194,7 +217,9 @@ class MemoryConsolidator:
     def _link_entity(self, node: MemoryNode, entity_type: str, name: str, role: str) -> None:
         if not name:
             return
-        normalized = name.replace("\\", "/").strip().casefold()
+        normalized = name.replace("\\", "/").strip()
+        if entity_type not in {"Class", "Function", "File"}:
+            normalized = normalized.casefold()
         entity = Entity(
             entity_id=self.store.entity_id(node.project_id, entity_type, normalized),
             project_id=node.project_id,

@@ -166,10 +166,13 @@ class ToolRuntime:
 
     def write_file(self, path: str, content: str) -> dict[str, Any]:
         file_path = self._path(path)
-        before = file_path.read_text(encoding="utf-8") if file_path.is_file() else ""
-        file_path.parent.mkdir(parents=True, exist_ok=True)
-        file_path.write_text(content, encoding="utf-8")
-        return self._change_result(path, before, content)
+        previous, before = self._previous_content(file_path)
+        return self._write_change(file_path, path, previous, before, content)
+
+    @staticmethod
+    def _previous_content(file_path):
+        data = file_path.read_bytes() if file_path.is_file() else b''
+        return data, data.decode('utf-8').replace('\r\n', '\n').replace('\r', '\n')
 
     def replace_text(self, path: str, old_text: str, new_text: str) -> dict[str, Any]:
         file_path = self._path(path)
@@ -177,7 +180,7 @@ class ToolRuntime:
             raise ToolError(f"file does not exist: {path}")
         if not old_text:
             raise ToolError("old_text must not be empty")
-        before = file_path.read_text(encoding="utf-8")
+        previous, before = self._previous_content(file_path)
         occurrences = before.count(old_text)
         if occurrences == 0:
             raise ToolError("old_text was not found; no changes were made")
@@ -186,10 +189,12 @@ class ToolRuntime:
                 f"old_text matched {occurrences} locations; provide a more specific match"
             )
         after = before.replace(old_text, new_text, 1)
-        file_path.write_text(after, encoding="utf-8")
-        return self._change_result(path, before, after)
+        return self._write_change(file_path, path, previous, before, after)
 
-    def _change_result(self, path: str, before: str, after: str) -> dict[str, Any]:
+    def _write_change(self, file_path: Path, path: str, previous: bytes, before: str, after: str) -> dict[str, Any]:
+        # Prepare the archive before changing the file. A capacity failure must leave its contents intact.
+        encoded = after.replace('\n', os.linesep).encode('utf-8')
+
         diff = "".join(
             difflib.unified_diff(
                 before.splitlines(keepends=True),
@@ -200,16 +205,18 @@ class ToolRuntime:
         )
         result = {
             "path": path,
-            "bytes_written": len(after.encode("utf-8")),
-            "before_hash": hashlib.sha256(before.encode("utf-8")).hexdigest(),
-            "after_hash": hashlib.sha256(after.encode("utf-8")).hexdigest(),
-            "changed": before != after,
+            "bytes_written": len(encoded),
+            "before_hash": hashlib.sha256(previous).hexdigest(),
+            "after_hash": hashlib.sha256(encoded).hexdigest(),
+            "changed": previous != encoded,
             "diff": diff[: self.max_output_chars],
             "diff_truncated": len(diff) > self.max_output_chars,
         }
 
         if result['diff_truncated']:
             self._attach_original(result, {"path": path, "diff": diff})
+        file_path.parent.mkdir(parents=True, exist_ok=True)
+        file_path.write_bytes(encoded)
         return result
 
     def run_command(self, command: str) -> dict[str, Any]:

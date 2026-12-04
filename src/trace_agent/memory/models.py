@@ -57,23 +57,32 @@ class RetrievedMemory:
     matched_entities: list[str] = field(default_factory=list)
     entities: list[dict[str, str]] = field(default_factory=list)
 
+    validity: str = 'historical'
+    evidence_kind: str = 'historical_record'
+
     def as_context(self) -> str:
         sources = [step.node_id for step in self.trace if step.layer == "L0"]
         source_text = ", ".join(sources[:3]) or "no L0 source"
-        verified = "verified" if self.node.metadata.get("verified") else "unverified"
         return (
-            f"{self.node.node_id} ({verified}, score={self.score:.3f}): "
-            f"{self.node.content}\nSource: {source_text}"
+            f"{self.node.node_id} ({self.evidence_kind}, {self.validity}): "
+            f"{self.node.content}\nSource (read_observation): {source_text}"
         )
 
     def as_evidence(self) -> dict[str, Any]:
         return {
             "node_id": self.node.node_id,
+            "project_id": self.node.project_id,
+            "task_id": self.node.task_id,
+            "provenance": {key: self.node.metadata[key] for key in ("final_event", "step", "turn", "attempt",
+                "after_hash", "hashes", "path", "workspace_fingerprint", "contract") if key in self.node.metadata},
             "layer": self.node.layer,
             "node_type": self.node.node_type,
             "content": self.node.content,
+            "validity": self.validity,
+            "evidence_kind": self.evidence_kind,
             "score": round(self.score, 4),
-            "verified": bool(self.node.metadata.get("verified")),
+            "verified": self.evidence_kind == "contract_acceptance" and self.validity == "current",
+            "recorded_verified": bool(self.node.metadata.get("verified")),
             "entities": list(self.entities),
             "trace": [
                 {
