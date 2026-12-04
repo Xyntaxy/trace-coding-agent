@@ -6,7 +6,8 @@ import uuid
 from time import perf_counter
 from typing import Any, Callable
 
-from .llm import ModelClient
+from .acceptance import ContractRun, TaskContract, fingerprint
+from .llm import ModelClient, ModelUsage
 from .runtime import (
     AgentMemory,
     AgentResult,
@@ -46,20 +47,51 @@ class AgentSession:
         self.last_report: TaskReport | None = None
         self.report_history: list[TaskReport] = []
         self._cancel_requested = threading.Event()
+        self._send_lock = threading.Lock()
+        self.runtime = RuntimeState()
+        self._turn_changes: set[str] = set()
+        self._turn_model_usage: list[ModelUsage | None] = []
+        self._contract_run: ContractRun | None = None
+        self._workspace = getattr(getattr(router, "runtime", None), "workspace", None)
+        initial, error = RuntimeState.workspace_snapshot(self._workspace)
+        self.runtime.reconcile(initial, error)
 
-    def send(self, task: str) -> AgentResult:
+    def send(self, task: str, *, contract: TaskContract | None = None) -> AgentResult:
+        if not self._send_lock.acquire(blocking=False):
+            raise RuntimeError("agent session already has a running turn")
+        try:
+            return self._send(task, contract)
+        finally:
+            self._send_lock.release()
+
+    def _send(self, task: str, contract: TaskContract | None) -> AgentResult:
         if self.closed:
             raise RuntimeError("agent session is closed")
         if not task.strip():
             raise ValueError("task must not be empty")
 
+        if contract is not None and self._workspace is None:
+            raise ValueError("an explicit contract requires a filesystem workspace")
         self.turn_count += 1
         self._cancel_requested.clear()
         started_at = utc_timestamp()
         executions: list[ToolExecution] = []
         retrieved_memories: list[str] = []
         memory_evidence: list[dict[str, Any]] = []
-        runtime = RuntimeState()
+        runtime = self.runtime
+        self._turn_changes = set()
+        self._turn_model_usage.clear()
+        current, error = RuntimeState.workspace_snapshot(self._workspace)
+        self._turn_changes.update(runtime.reconcile(current, error))
+        previous = self._contract_run
+        continuing = previous and previous.state != "accepted" and previous.contract == contract
+        if contract is not None and not continuing:
+            if error or current is None:
+                raise RuntimeError("cannot establish task baseline")
+            self._contract_run = ContractRun(contract, task, current.copy())
+        elif self._contract_run and self._contract_run.state == "accepted":
+            self._contract_run = None
+        run = self._contract_run
         memory_context = ""
         if self.memory:
             self.memory.begin_task(task)
@@ -95,9 +127,18 @@ class AgentSession:
                     ),
                 }
             )
+        if not run and previous:
+            self.messages.append({"role": "system", "content": "The previous task contract has ended."})
+        if run:
+            self.messages.append({"role": "system", "content":
+                "Caller task contract for this turn: " + run.contract.describe() +
+                ". The runtime independently checks acceptance when you return a final answer."})
         self.messages.append({"role": "user", "content": task})
         self.trace(f"[USER]\n{task}")
 
+        if run and len(run.attempts) >= run.contract.max_attempts:
+            run.state = "failed"
+            return self._reject_contract(task, 0, started_at, executions, retrieved_memories, memory_evidence)
         for step in range(1, self.max_steps + 1):
             if self._cancel_requested.is_set():
                 return self._cancel_result(
@@ -107,23 +148,39 @@ class AgentSession:
             try:
                 message = self.client.complete(self.messages, TOOL_SCHEMAS)
             except Exception as exc:
+                self._turn_model_usage.append(None)
                 answer = summarize_model_error(exc, step)
                 self.messages.append({"role": "assistant", "content": answer})
                 self.trace(f"[MODEL ERROR]\n{answer}")
-                if self.memory:
-                    self.memory.finish_task(answer, "model_error")
                 return self._finish_result(
                     task, answer, step, "model_error", started_at, executions,
                     retrieved_memories, memory_evidence, failed=True,
                     error=f"{type(exc).__name__}: {exc}",
                 )
 
+            self._turn_model_usage.append(getattr(message, "usage", None))
             assistant_message = message.model_dump(exclude_none=True)
             self.messages.append(assistant_message)
 
             if not message.tool_calls:
                 answer = message.content or "Task finished without a final message."
-                if runtime.workspace_dirty:
+                # Inspect again after inference; tools are not the only source of edits.
+                current, error = RuntimeState.workspace_snapshot(self._workspace)
+                self._turn_changes.update(runtime.reconcile(current, error, step))
+                if self._cancel_requested.is_set():
+                    return self._cancel_result(task, step, started_at, executions, retrieved_memories, memory_evidence)
+                if run:
+                    self._check_contract(run, step)
+                    if self._cancel_requested.is_set():
+                        run.state = "pending"
+                        return self._cancel_result(task, step, started_at, executions, retrieved_memories, memory_evidence)
+                    if run.state != "accepted":
+                        if len(run.attempts) >= run.contract.max_attempts:
+                            return self._reject_contract(task, step, started_at, executions,
+                                                         retrieved_memories, memory_evidence)
+                        self.messages.append({"role": "system", "content": "Task acceptance failed: " + run.reason})
+                        continue
+                elif runtime.workspace_dirty:
                     reminder = (
                         "Runtime verification required: files were modified at step "
                         f"{runtime.last_mutation_step}, but no successful test, build, lint, "
@@ -134,8 +191,6 @@ class AgentSession:
                     self.messages.append({"role": "system", "content": reminder})
                     continue
                 self.trace(f"[FINAL]\n{answer}")
-                if self.memory:
-                    self.memory.finish_task(answer, "completed")
                 return self._finish_result(
                     task, answer, step, "completed", started_at, executions,
                     retrieved_memories, memory_evidence,
@@ -154,11 +209,17 @@ class AgentSession:
                     )
                 tool_started_at = utc_timestamp()
                 tool_started = perf_counter()
-                result = self.router.execute(call.function.name, call.function.arguments)
+                before, before_error = RuntimeState.workspace_snapshot(self._workspace)
+                self._turn_changes.update(runtime.reconcile(before, before_error, step))
+                result = self._execute_tool(call.function.name, call.function.arguments)
+                after, after_error = RuntimeState.workspace_snapshot(self._workspace)
+                changed_paths = runtime.reconcile(after, after_error, step)
+                self._turn_changes.update(changed_paths)
                 duration_ms = round((perf_counter() - tool_started) * 1000, 3)
                 tool_finished_at = utc_timestamp()
                 result = runtime.observe(
-                    step, call.function.name, call.function.arguments, result
+                    step, call.function.name, call.function.arguments, result, changed_paths,
+                    turn=self.turn_count, cwd=str(self._workspace or ""),
                 )
                 executions.append(
                     self._tool_execution(
@@ -180,8 +241,6 @@ class AgentSession:
         answer = f"Stopped after reaching the {self.max_steps}-step runtime limit."
         self.messages.append({"role": "assistant", "content": answer})
         self.trace(f"[STOPPED]\n{answer}")
-        if self.memory:
-            self.memory.finish_task(answer, "step_limit")
         return self._finish_result(
             task,
             answer,
@@ -193,6 +252,57 @@ class AgentSession:
             memory_evidence,
             stopped_by_limit=True,
         )
+
+    def _execute_tool(self, name: str, arguments: str) -> str:
+        run = self._contract_run
+        if run and run.contract.kind == "read_only" and name in {"run_command", "write_file", "replace_text"}:
+            return json.dumps({"ok": False, "error": "tool disallowed by read-only contract"})
+        if run and name in {"write_file", "replace_text"}:
+            try:
+                path = json.loads(arguments)["path"]
+            except (ValueError, TypeError, KeyError):
+                path = None
+            if path not in run.contract.allowed_files:
+                return json.dumps({"ok": False, "error": "path outside contract write scope"})
+        return self.router.execute(name, arguments)
+
+    def _check_contract(self, run: ContractRun, step: int) -> None:
+        runtime = self.runtime
+        before = runtime.snapshot or {}
+        if runtime.snapshot_error:
+            record = dict(turn=self.turn_count, step=step, passed=False, valid=False,
+                          output="Cannot verify workspace snapshot", check_type="snapshot", source="runtime_contract")
+            run.attempts.append(record)
+        else:
+            try:
+                record = run.evaluate(self._workspace, before, step, self.turn_count, runtime.pending_files)
+            except (OSError, RuntimeError) as exc:
+                record = dict(turn=self.turn_count, step=step, source="runtime_contract", check_type="error",
+                              cwd=str(self._workspace), passed=False, valid=False, exit_code=None, timed_out=False,
+                              output=f"Cannot complete acceptance check: {exc}", fingerprint=fingerprint(before))
+                run.attempts.append(record)
+        after, error = RuntimeState.workspace_snapshot(self._workspace)
+        changed = runtime.reconcile(after, error, step)
+        self._turn_changes.update(changed)
+        if error or changed:
+            record.update(passed=False, output="Workspace changed during acceptance or could not be read. " +
+                          record["output"])
+        run.state = "accepted" if record["passed"] else "failed"
+        record["valid"] = record["passed"]
+        run.reason = record.get("error") or record["output"][-3000:] or ("Check passed" if record["passed"] else "Check failed")
+        if record.get("timed_out"):
+            run.reason = "Acceptance check timed out. " + run.reason
+        self.trace(f"[ACCEPTANCE {run.state.upper()}] {run.reason}")
+        if record["passed"] and run.contract.kind != "read_only":
+            covered = set(record["files"]) | runtime.pending_files
+            runtime.record_check(record["command"], "task_acceptance", covered, step, self.turn_count,
+                                 str(self._workspace), record["output"])
+
+    def _reject_contract(self, task, step, started_at, executions, retrieved_memories, memory_evidence):
+        answer = "Acceptance attempt budget exhausted. " + self._contract_run.reason
+        self.messages.append({"role": "assistant", "content": answer})
+        return self._finish_result(task, answer, step, "acceptance_failed", started_at, executions,
+                                   retrieved_memories, memory_evidence, failed=True)
 
     def _cancel_result(
         self,
@@ -206,8 +316,6 @@ class AgentSession:
         answer = "Task cancelled by the user."
         self.messages.append({"role": "assistant", "content": answer})
         self.trace(f"[CANCELLED]\n{answer}")
-        if self.memory:
-            self.memory.finish_task(answer, "cancelled")
         return self._finish_result(
             task,
             answer,
@@ -236,39 +344,50 @@ class AgentSession:
         cancelled: bool = False,
         error: str | None = None,
     ) -> AgentResult:
+        current, snapshot_error = RuntimeState.workspace_snapshot(self._workspace)
+        changed = self.runtime.reconcile(current, snapshot_error, steps)
+        self._turn_changes.update(changed)
+        if status == "completed" and (changed or snapshot_error):
+            status, failed = "verification_invalidated", True
+            answer = "Workspace changed or became unreadable before the task report was finalized."
+            self.messages.append({"role": "system", "content": answer})
+            if self._contract_run:
+                self._contract_run.state = "pending"
+                self._contract_run.reason = answer
+                self._contract_run.attempts[-1]["valid"] = False
         changed_files = tuple(
             dict.fromkeys(
-                item.result["path"]
+                path
                 for item in executions
-                if item.ok
-                and item.name in {"write_file", "replace_text"}
-                and item.result.get("changed", True)
-                and item.result.get("path")
+                for path in (
+                    [item.result["path"]] if item.ok and item.name in {"write_file", "replace_text"}
+                    and item.result.get("changed", True) and item.result.get("path") else []
+                )
             )
         )
+        # Include command-side writes, deletions and renames observed during this turn.
+        changed_files = tuple(dict.fromkeys((*changed_files, *sorted(self._turn_changes))))
         verification_commands = tuple(
             item.result["command"]
             for item in executions
             if item.ok
             and item.name == "run_command"
-            and item.result.get("exit_code") == 0
-            and RuntimeState._is_verification_command(str(item.result.get("command", "")))
+            and any(e.get("valid") and e.get("turn") == self.turn_count and e["step"] == item.step
+                    and e["command"] == item.result.get("command") for e in self.runtime.evidence)
         )
-        failed_verification = any(
-            item.ok
-            and item.name == "run_command"
-            and item.result.get("exit_code") not in {None, 0}
-            and RuntimeState._is_verification_command(str(item.result.get("command", "")))
-            for item in executions
-        )
-        if not changed_files:
-            verification_status = "not_required"
-        elif verification_commands:
-            verification_status = "verified"
-        elif failed_verification:
-            verification_status = "failed"
+        verification_status = self.runtime.verification_status
+        run = self._contract_run
+        if run:
+            if (status != "acceptance_failed" and run.state == "failed" and
+                    run.attempts[-1].get("fingerprint") != fingerprint(self.runtime.snapshot or {})):
+                run.state = "pending"
+            acceptance = run.report()
+            current_hash = fingerprint(self.runtime.snapshot or {})
+            for attempt in acceptance["attempts"]:
+                attempt["valid"] = bool(attempt["valid"] and not self.runtime.snapshot_error
+                                        and current_hash == attempt.get("fingerprint"))
         else:
-            verification_status = "unverified"
+            acceptance = {"status": "unspecified", "reason": "No caller-defined task acceptance criteria."}
         report = TaskReport(
             session_id=self.session_id,
             turn=self.turn_count,
@@ -284,8 +403,24 @@ class AgentSession:
             retrieved_memories=tuple(retrieved_memories),
             memory_evidence=tuple(memory_evidence),
             verification_status=verification_status,
+            acceptance=acceptance,
+            model_usage=tuple(self._turn_model_usage),
+            verification_evidence=tuple(
+                {**item, "files": active, "hashes": {p: item["hashes"].get(p) for p in active}}
+                for item in self.runtime.evidence
+                if item.get("valid", True) and (active := [p for p in item["files"]
+                               if p in self.runtime.verified_files
+                               and (self.runtime.snapshot is None
+                                    or self.runtime.snapshot.get(p) == item["hashes"].get(p))])
+            ),
             error=error,
         )
+        if self.memory:
+            finish_report = getattr(self.memory, "finish_report", None)
+            if finish_report is None:
+                self.memory.finish_task(answer, status)
+            else:
+                finish_report(report)
         self.last_report = report
         self.report_history.append(report)
         return AgentResult(

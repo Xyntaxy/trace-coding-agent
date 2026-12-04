@@ -1,10 +1,34 @@
 # Trace Coding Agent
+一个运行在本地代码工作区中的编程智能体，具备自主工具调用、修改后强制验证，以及可回溯到原始执行证据的 L0–L3 分层记忆。
 
+## 工程化升级与离线学习
+
+本轮保留原 Runtime、分层记忆和 Verification Gate，增加统一 Provider 消息与确定性 Mock。
+当前实现、已知缺陷和后续范围见：
+
+- [源码审查与模块对照](docs/analysis/CURRENT_AUDIT.md)
+- [参考源码与复用判断](docs/analysis/REFERENCE_COMPARISON.md)
+- [增量架构设计](docs/architecture/TRACEAGENT_DESIGN.md)
+- [路线图](docs/ROADMAP.md)
+- [Provider 学习文档及面试问答](docs/learning/MOCK_PROVIDER.md)
+- [实际运行记录](docs/analysis/VALIDATION.md)
+
+安装依赖后，可在仓库根目录执行不需要 API Key 的例子：
+
+```powershell
+$env:PYTHONPATH = 'src'
+python examples/mock_provider_demo.py
+```
+
+例子使用临时工作区，经历文件写入、提前完成被门禁拦截、Python 语法检查、最终报告，
+同时记录 SQLite 记忆。它验证本地执行机制；真实模型能力需独立评测。
+
+GitHub：https://github.com/Xyntaxy/trace-coding-agent
 一个运行在本地代码工作区中的编程智能体，具备自主工具调用、修改后强制验证，以及可回溯到原始执行证据的 L0–L3 分层记忆。
 
 项目没有使用 LangChain、LlamaIndex、OpenAI Agents SDK 或 AutoGen 等 Agent 框架。Agent Loop、Session 上下文、Tool Router、运行时约束、任务报告和记忆构建均在仓库内实现；模型通过 OpenAI-compatible Tool Calling 接口参与推理，本地 Runtime 负责真正的文件访问、代码修改和命令执行。
 
-GitHub：<https://github.com/mitbff/trace-coding-agent>
+GitHub：<https://github.com/Xyntaxy/trace-coding-agent>
 
 ## 项目概览
 

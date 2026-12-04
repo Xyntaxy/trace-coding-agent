@@ -4,7 +4,9 @@ import json
 import difflib
 import hashlib
 import locale
+import os
 import subprocess
+from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable
@@ -12,6 +14,10 @@ from typing import Any, Callable
 
 class ToolError(Exception):
     """An error safe to return to the model as an observation."""
+
+    def __init__(self, message: str, result: dict[str, Any] | None = None):
+        super().__init__(message)
+        self.result = result
 
 
 @dataclass
@@ -96,8 +102,14 @@ class ToolRuntime:
         matches: list[dict[str, Any]] = []
         output_chars = 0
         truncated = False
-        candidates = [root] if root.is_file() else root.rglob("*")
-        for file_path in candidates:
+
+        def candidate_files() -> Iterator[Path]:
+            for directory, subdirs, files in os.walk(root):
+                subdirs[:] = sorted(name for name in subdirs if name not in excluded_dirs)
+                for name in sorted(files):
+                    yield Path(directory) / name
+
+        for file_path in candidate_files():
             if not file_path.is_file():
                 continue
             relative = file_path.relative_to(self.workspace)
@@ -194,10 +206,13 @@ class ToolRuntime:
                 timeout=self.command_timeout,
             )
         except subprocess.TimeoutExpired as exc:
-            raise ToolError(f"command timed out after {self.command_timeout}s") from exc
+            details = {"command": command, "cwd": str(self.workspace), "exit_code": None, "timed_out": True}
+            raise ToolError(f"command timed out after {self.command_timeout}s", details) from exc
         return {
             "command": command,
             "exit_code": completed.returncode,
+            "cwd": str(self.workspace),
+            "timed_out": False,
             "stdout": completed.stdout[: self.max_output_chars],
             "stderr": completed.stderr[: self.max_output_chars],
             "truncated": len(completed.stdout) > self.max_output_chars
@@ -317,5 +332,10 @@ class ToolRouter:
             if tool is None:
                 raise ToolError(f"unknown tool: {name}")
             return json.dumps({"ok": True, "result": tool(**arguments)}, ensure_ascii=False)
-        except (ToolError, TypeError, json.JSONDecodeError, OSError) as exc:
+        except ToolError as exc:
+            payload = {"ok": False, "error": str(exc)}
+            if exc.result is not None:
+                payload["result"] = exc.result
+            return json.dumps(payload, ensure_ascii=False)
+        except (TypeError, json.JSONDecodeError, OSError) as exc:
             return json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False)

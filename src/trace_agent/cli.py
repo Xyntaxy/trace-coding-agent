@@ -1,9 +1,12 @@
 from __future__ import annotations
 
 import argparse
+import json
+from pathlib import Path
 import sys
 from collections.abc import Callable
 
+from .acceptance import TaskContract
 from .bootstrap import create_session
 from .repl import ChatREPL
 
@@ -19,6 +22,7 @@ def build_parser() -> argparse.ArgumentParser:
         default="full",
         help="Memory mode: disabled, L0 trace only, or hierarchical retrieval",
     )
+    parser.add_argument("--contract", type=Path, help="Caller-owned task contract JSON for a positional task")
     parser.add_argument("--memory-db", help="Optional SQLite memory database path")
     parser.add_argument(
         "--interface",
@@ -63,6 +67,14 @@ def main() -> None:
     args = build_parser().parse_args()
     if args.task is not None and args.interface == "web":
         build_parser().error("a positional task cannot be combined with --interface web")
+    contract = None
+    if args.contract:
+        if not args.task:
+            build_parser().error("--contract requires a positional task")
+        try:
+            contract = TaskContract(**json.loads(args.contract.read_text(encoding="utf-8")))
+        except (OSError, TypeError, ValueError) as exc:
+            build_parser().error(f"invalid contract: {exc}")
     interface = args.interface
     if args.task is None and interface == "choose":
         interface = choose_interface()
@@ -78,7 +90,7 @@ def main() -> None:
 
             raise SystemExit(serve(session, args.host, args.port))
         raise SystemExit(ChatREPL(session).run())
-    result = session.send(args.task)
+    result = session.send(args.task, contract=contract)
     if result.failed:
         raise SystemExit(1)
     raise SystemExit(2 if result.stopped_by_limit else 0)

@@ -1,12 +1,91 @@
 from __future__ import annotations
 
+from copy import deepcopy
+from dataclasses import dataclass
 from typing import Any, Protocol
 
 from openai import OpenAI
 
 
 class ModelClient(Protocol):
-    def complete(self, messages: list[dict[str, Any]], tools: list[dict[str, Any]]) -> Any: ...
+    def complete(
+        self, messages: list[dict[str, Any]], tools: list[dict[str, Any]]
+    ) -> ModelMessage: ...
+
+
+@dataclass(frozen=True)
+class ModelFunction:
+    name: str
+    arguments: str
+
+
+@dataclass(frozen=True)
+class ModelToolCall:
+    id: str
+    function: ModelFunction
+
+
+@dataclass(frozen=True)
+class ModelUsage:
+    prompt_tokens: int | None
+    completion_tokens: int | None
+    total_tokens: int | None
+
+
+@dataclass(frozen=True)
+class ModelMessage:
+    """Provider-independent assistant message consumed by AgentSession."""
+
+    content: str | None = None
+    tool_calls: tuple[ModelToolCall, ...] = ()
+    usage: ModelUsage | None = None
+
+    def model_dump(self, exclude_none: bool = True) -> dict[str, Any]:
+        result: dict[str, Any] = {"role": "assistant"}
+        if self.content is not None or not exclude_none:
+            result["content"] = self.content
+        if self.tool_calls:
+            result["tool_calls"] = [
+                {
+                    "id": call.id,
+                    "type": "function",
+                    "function": {
+                        "name": call.function.name,
+                        "arguments": call.function.arguments,
+                    },
+                }
+                for call in self.tool_calls
+            ]
+        return result
+
+
+class MockScriptExhausted(RuntimeError):
+    """The runtime requested more responses than the script provides."""
+
+
+class MockModelClient:
+    """Replay a finite script through the same interface as the live provider."""
+
+    def __init__(self, responses: list[ModelMessage | Exception]) -> None:
+        self._responses = tuple(responses)
+        self._index = 0
+        self._calls: list[tuple[list[dict[str, Any]], list[dict[str, Any]]]] = []
+
+    @property
+    def calls(self) -> list[tuple[list[dict[str, Any]], list[dict[str, Any]]]]:
+        return deepcopy(self._calls)
+
+    def complete(self, messages: list[dict[str, Any]], tools: list[dict[str, Any]]) -> ModelMessage:
+        self._calls.append(deepcopy((messages, tools)))
+        if self._index >= len(self._responses):
+            raise MockScriptExhausted(
+                f"mock model script exhausted after {len(self._responses)} responses"
+            )
+        response = self._responses[self._index]
+        self._index += 1
+        if isinstance(response, Exception):
+            raise response
+        return response
 
 
 class OpenAIModelClient:
@@ -26,11 +105,25 @@ class OpenAIModelClient:
         )
         self.model = model
 
-    def complete(self, messages: list[dict[str, Any]], tools: list[dict[str, Any]]) -> Any:
+    def complete(self, messages: list[dict[str, Any]], tools: list[dict[str, Any]]) -> ModelMessage:
         response = self.client.chat.completions.create(
             model=self.model,
             messages=messages,
             tools=tools,
             tool_choice="auto",
         )
-        return response.choices[0].message
+        message = response.choices[0].message
+        calls = []
+        for call in message.tool_calls or ():
+            if call.type != "function":
+                raise ValueError(f"unsupported tool call type: {call.type}")
+            calls.append(
+                ModelToolCall(call.id, ModelFunction(call.function.name, call.function.arguments))
+            )
+        usage = response.usage
+        return ModelMessage(
+            content=message.content,
+            tool_calls=tuple(calls),
+            usage=ModelUsage(usage.prompt_tokens, usage.completion_tokens, usage.total_tokens)
+            if usage is not None else None,
+        )

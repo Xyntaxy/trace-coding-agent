@@ -12,7 +12,7 @@ class MemoryConsolidator:
     def __init__(self, store: SQLiteMemoryStore) -> None:
         self.store = store
 
-    def consolidate(self, trace: TaskTrace, status: str) -> MemoryNode:
+    def consolidate(self, trace: TaskTrace, status: str, evidence: dict | None = None) -> MemoryNode:
         events = self.store.task_nodes(trace.task_id, "L0")
         atomic_nodes: list[MemoryNode] = []
         touched_files: set[str] = set()
@@ -61,6 +61,14 @@ class MemoryConsolidator:
                 exit_code = result.get("exit_code")
                 commands.append((command, exit_code))
                 succeeded = exit_code == 0
+                verified_hashes = None
+                if evidence is None:
+                    verification = self._is_verification_command(command)
+                else:
+                    verified_hashes = {path: digest for item in evidence["verification_evidence"]
+                                       if item["command"] == command and item["step"] == metadata.get("step")
+                                       for path, digest in item["hashes"].items()}
+                    verification = bool(verified_hashes)
                 stdout = str(result.get("stdout", "")).strip()
                 stderr = str(result.get("stderr", "")).strip()
                 summary = (stdout or stderr)[:500]
@@ -75,24 +83,25 @@ class MemoryConsolidator:
                         "verified": succeeded,
                         "command": command,
                         "exit_code": exit_code,
-                        "verification_command": self._is_verification_command(command),
+                        "verification_command": verification,
                     },
                 )
                 self._link_entity(atomic, "Command", command, "executed")
-                if self._is_verification_command(command):
+                if verification:
                     self._link_entity(atomic, "Test", command, "test_suite")
                 if not succeeded and (stderr or stdout):
                     error_name = self._error_name(stderr or stdout)
                     self._link_entity(atomic, "Error", error_name, "produced")
                 atomic_nodes.append(atomic)
 
-                if succeeded and self._is_verification_command(command):
+                if succeeded and verification:
                     for change in atomic_nodes:
-                        if change.node_type == "code_change":
+                        if change.node_type != "code_change":
+                            continue
+                        if verified_hashes is None or verified_hashes.get(change.metadata["path"]) == change.metadata["after_hash"]:
                             self._edge(atomic.node_id, change.node_id, "VERIFIES", trace.task_id)
                             self.store.mark_verified(change.node_id)
 
-                if succeeded and self._is_verification_command(command):
                     project_memory = MemoryNode(
                         node_id=f"l3:{trace.task_id}:test-command",
                         project_id=trace.project_id,
@@ -136,7 +145,8 @@ class MemoryConsolidator:
             confidence=1.0,
             created_at=utc_now(),
             metadata={
-                "verified": any(code == 0 for _, code in commands),
+                "verified": (evidence["acceptance"]["status"] == "accepted" if evidence is not None
+                             else any(code == 0 for _, code in commands)),
                 "status": status,
                 "files": sorted(touched_files),
                 "commands": [{"command": cmd, "exit_code": code} for cmd, code in commands],

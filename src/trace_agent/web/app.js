@@ -58,6 +58,7 @@ function markdown(value) {
 }
 let busy = false;
 let lastEventId = 0;
+let pollingEvents = false;
 let currentState = null;
 let selectedTurn = null;
 
@@ -107,10 +108,14 @@ function renderReport(report) {
   }
   selectedTurn = report.turn;
   const verificationLabels = {
-    verified: '已验证', failed: '验证失败', unverified: '尚未验证', not_required: '无需验证'
+    verified: '改动已有检查证据', partial: '部分改动已检查',
+    failed: '检查失败', unverified: '改动尚未检查', not_required: '无待检查改动'
   };
+  const acceptance = {accepted: '已按约定验收', failed: '验收失败', pending: '等待验收', unspecified: '未指定验收条件'};
+  const scopes = (report.verification_evidence || []).map(item =>
+    `${item.scope}: ${item.files.join(', ')} (${item.command})`).join('\n');
   $('report').className = 'report-grid';
-  $('report').innerHTML = `<div class="metric"><small>任务状态</small><strong class="status-${esc(report.status)}">${esc(report.status)}</strong></div><div class="metric"><small>执行步数</small><strong>${report.steps}</strong></div><div class="metric"><small>改动文件</small><strong>${report.changed_files.length}</strong></div><div class="metric"><small>验证状态</small><strong class="${esc(report.verification_status)}">${esc(verificationLabels[report.verification_status] || report.verification_status)}</strong></div>`;
+  $('report').innerHTML = `<div class="metric"><small>任务状态</small><strong class="status-${esc(report.status)}">${esc(report.status)}</strong><small>${esc(acceptance[report.acceptance?.status] || acceptance.unspecified)}</small></div><div class="metric"><small>执行步数</small><strong>${report.steps}</strong></div><div class="metric"><small>改动文件</small><strong>${report.changed_files.length}</strong></div><div class="metric"><small>文件检查状态（不代表任务验收）</small><strong class="${esc(report.verification_status)}">${esc(verificationLabels[report.verification_status] || report.verification_status)}</strong>${scopes ? `<pre>${esc(scopes)}</pre>` : ''}</div>`;
   $('calls').innerHTML = report.tool_executions.length
     ? report.tool_executions.map((item, index) => `<details><summary>${index + 1}. ${esc(item.name)} · ${item.ok ? '成功' : '错误'} · ${Number(item.duration_ms || 0).toFixed(1)} ms</summary><pre>${esc(JSON.stringify({arguments: item.arguments, result: item.result, error: item.error}, null, 2))}</pre></details>`).join('')
     : '<div class="empty">本轮没有工具调用</div>';
@@ -152,6 +157,7 @@ function appendEvents(events) {
   if (!events.length) return;
   if ($('activity').querySelector('.empty')) $('activity').innerHTML = '';
   for (const event of events) {
+    if (event.id <= lastEventId) continue;
     lastEventId = Math.max(lastEventId, event.id);
     const node = document.createElement('div');
     node.className = `event ${event.kind}`;
@@ -162,12 +168,26 @@ function appendEvents(events) {
 }
 
 async function pollEvents() {
+  if (pollingEvents) return;
+  pollingEvents = true;
   try {
     const response = await fetch(`/api/events?after=${lastEventId}`);
     const data = await response.json();
+    if (data.cursor_ahead) {
+      lastEventId = data.oldest_available - 1;
+      $('activity').innerHTML = '';
+    }
+    if (data.gap || data.cursor_ahead) {
+      const notice = document.createElement('div');
+      notice.className = 'event runtime';
+      notice.textContent = data.gap
+        ? `部分历史事件已淘汰；从事件 ${data.oldest_available} 继续。`
+        : '事件流已重置；正在读取当前保留的事件。';
+      $('activity').appendChild(notice);
+    }
     appendEvents(data.events || []);
     if (busy) setRunning(data.running);
-  } catch (_) {}
+  } catch (_) {} finally { pollingEvents = false; }
 }
 
 async function load() {

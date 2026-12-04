@@ -1,11 +1,16 @@
 from __future__ import annotations
 
 import json
+import hashlib
 import platform
 import re
-from dataclasses import dataclass
+import shlex
+from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
+from pathlib import Path
 from typing import Any, Protocol
+
+from .llm import ModelUsage
 
 
 SYSTEM_PROMPT = """You are a coding agent working inside a local project workspace.
@@ -58,7 +63,10 @@ class TaskReport:
     retrieved_memories: tuple[str, ...] = ()
     memory_evidence: tuple[dict[str, Any], ...] = ()
     verification_status: str = "not_required"
+    verification_evidence: tuple[dict[str, Any], ...] = ()
     error: str | None = None
+    model_usage: tuple[ModelUsage | None, ...] = ()
+    acceptance: dict[str, Any] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -68,6 +76,7 @@ class TaskReport:
             "status": self.status,
             "answer": self.answer,
             "steps": self.steps,
+            "model_usage": [asdict(usage) if usage is not None else None for usage in self.model_usage],
             "started_at": self.started_at,
             "finished_at": self.finished_at,
             "tool_executions": [
@@ -90,6 +99,8 @@ class TaskReport:
             "retrieved_memories": list(self.retrieved_memories),
             "memory_evidence": list(self.memory_evidence),
             "verification_status": self.verification_status,
+            "acceptance": self.acceptance,
+            "verification_evidence": list(self.verification_evidence),
             "file_diffs": self.file_diffs(),
             "error": self.error,
         }
@@ -164,8 +175,80 @@ class RuntimeState:
     last_verification_step: int | None = None
     last_failed_signature: str | None = None
     consecutive_failure_count: int = 0
+    pending_files: set[str] = field(default_factory=set)
+    changed_files: set[str] = field(default_factory=set)
+    verified_files: set[str] = field(default_factory=set)
+    evidence: list[dict[str, Any]] = field(default_factory=list)
+    verification_failed: bool = False
+    snapshot: dict[str, str] | None = None
+    snapshot_error: bool = False
 
-    def observe(self, step: int, tool_name: str, arguments_json: str, result_json: str) -> str:
+    @staticmethod
+    def workspace_snapshot(workspace: Path | None) -> tuple[dict[str, str] | None, bool]:
+        if workspace is None:
+            return None, False
+        ignored = {".git", ".trace-agent", ".venv", "venv", "node_modules",
+                   "__pycache__", ".pytest_cache", ".pytest-tmp"}
+        result: dict[str, str] = {}
+        try:
+            for path in workspace.rglob("*"):
+                relative = path.relative_to(workspace)
+                if any(part in ignored for part in relative.parts):
+                    continue
+                if path.is_symlink():
+                    result[relative.as_posix()] = "symlink:" + str(path.readlink())
+                elif path.is_file():
+                    result[relative.as_posix()] = hashlib.sha256(path.read_bytes()).hexdigest()
+        except OSError:
+            return None, True
+        return result, False
+
+    def reconcile(self, current: dict[str, str] | None, error: bool = False, step: int = 0) -> set[str]:
+        if error:
+            self.snapshot_error = True
+            self.workspace_dirty = True
+            return set()
+        if current is None:
+            return set()
+        if self.snapshot_error:
+            self.snapshot_error = False
+            if self.verified_files:
+                self.mutate(self.verified_files.copy(), step)
+            self.workspace_dirty = bool(self.pending_files)
+        changed = {path for path in self.snapshot.keys() | current.keys()
+                   if self.snapshot.get(path) != current.get(path)} if self.snapshot is not None else set()
+        if changed:
+            self.mutate(changed, step)
+        self.snapshot = current
+        return changed
+
+    def mutate(self, paths: set[str], step: int) -> None:
+        # Whole-workspace checks depend on tests and configuration as well as source.
+        for item in self.evidence:
+            if item.get("valid", True) and (item["scope"] in {"workspace_tests", "task_acceptance"}
+                                            or paths.intersection(item["files"])):
+                item["valid"] = False
+                self.pending_files.update(item["files"])
+                self.verified_files.difference_update(item["files"])
+        self.pending_files.update(paths)
+        self.changed_files.update(paths)
+        self.verified_files.difference_update(paths)
+        self.workspace_dirty = True
+        self.verification_failed = False
+        self.last_mutation_step = step
+
+    @property
+    def verification_status(self) -> str:
+        if self.snapshot_error:
+            return "unverified"
+        if self.verification_failed and self.pending_files:
+            return "failed"
+        if self.pending_files:
+            return "partial" if self.verified_files else "unverified"
+        return "verified" if self.verified_files else "not_required"
+
+    def observe(self, step: int, tool_name: str, arguments_json: str, result_json: str,
+                changed_paths: set[str] | None = None, *, turn: int = 0, cwd: str = "") -> str:
         try:
             payload = json.loads(result_json)
         except json.JSONDecodeError:
@@ -173,6 +256,13 @@ class RuntimeState:
             self.consecutive_failure_count = 0
             return result_json
         if not payload.get("ok"):
+            if tool_name == "run_command" and self.pending_files:
+                try:
+                    command = json.loads(arguments_json).get("command", "")
+                except (ValueError, AttributeError):
+                    command = ""
+                if isinstance(command, str) and self._verification_scope(command)[0]:
+                    self.verification_failed = True
             signature = self._failure_signature(tool_name, arguments_json, payload)
             if signature == self.last_failed_signature:
                 self.consecutive_failure_count += 1
@@ -191,17 +281,51 @@ class RuntimeState:
         self.consecutive_failure_count = 0
         result = payload.get("result", {})
         if tool_name in {"write_file", "replace_text"} and result.get("changed", True):
-            self.workspace_dirty = True
-            self.last_mutation_step = step
-        if (
-            tool_name == "run_command"
-            and self.workspace_dirty
-            and result.get("exit_code") == 0
-            and self._is_verification_command(str(result.get("command", "")))
-        ):
-            self.workspace_dirty = False
-            self.last_verification_step = step
+            path = str(result.get("path", ""))
+            if path and not changed_paths:
+                self.mutate({path}, step)
+        if tool_name == "run_command":
+            command = str(result.get("command", ""))
+            scope, paths = self._verification_scope(command)
+            if scope:
+                output = str(result.get("stdout", "")) + "\n" + str(result.get("stderr", ""))
+                success = result.get("exit_code") == 0
+                if scope == "workspace_tests":
+                    success = success and self._tests_executed(command, output)
+                if not success:
+                    if scope == "workspace_tests" and self.verified_files:
+                        self.mutate(self.verified_files.copy(), step)
+                    self.verification_failed = True
+                elif not changed_paths and not self.snapshot_error:
+                    covered = self.pending_files.copy() if scope == "workspace_tests" else self.pending_files & paths
+                    if scope == "syntax" and self.snapshot is not None:
+                        covered.intersection_update(self.snapshot)
+                    if covered:
+                        self.record_check(command, scope, covered, step, turn, cwd, output)
+        self.workspace_dirty = bool(self.pending_files) or self.snapshot_error
         return result_json
+
+    def record_check(self, command: str | list[str], scope: str, covered: set[str], step: int,
+                     turn: int, cwd: str, output: str) -> None:
+        self.pending_files.difference_update(covered)
+        self.verified_files.update(covered)
+        self.last_verification_step = step
+        self.verification_failed = False
+        self.workspace_dirty = bool(self.pending_files) or self.snapshot_error
+        self.evidence.append(dict(command=command, scope=scope, files=sorted(covered),
+                                  hashes={p: self.snapshot.get(p) for p in covered} if self.snapshot is not None else {},
+                                  step=step, turn=turn, cwd=cwd, exit_code=0, timed_out=False, output=output[-2000:],
+                                  source="runtime_contract" if scope == "task_acceptance" else "tool", valid=True))
+
+    @staticmethod
+    def _tests_executed(command: str, output: str) -> bool:
+        if "unittest" in command.split():
+            ran = re.search(r"^Ran (\d+) tests? in ", output, re.M)
+            skipped = re.search(r"^OK \(skipped=(\d+)\)", output, re.M)
+            return bool(ran and re.search(r"^OK(?: \(|$)", output, re.M)
+                        and int(ran[1]) > (int(skipped[1]) if skipped else 0))
+        lines = output.strip().splitlines()
+        return bool(lines and re.search(r"(?:^|[= ,])[1-9]\d* passed(?:[, ]|$)", lines[-1]))
 
     @staticmethod
     def _failure_signature(tool_name: str, arguments_json: str, payload: dict[str, Any]) -> str:
@@ -215,25 +339,37 @@ class RuntimeState:
 
     @staticmethod
     def _is_verification_command(command: str) -> bool:
-        lowered = command.casefold()
-        markers = (
-            "pytest",
-            "unittest",
-            "npm test",
-            "npm run test",
-            "cargo test",
-            "go test",
-            " test ",
-            "build",
-            "lint",
-            "ruff",
-            "mypy",
-            "pyright",
-            "compileall",
-        )
-        if any(marker in f" {lowered} " for marker in markers):
-            return True
-        return bool(re.search(r"(?:^|\s)(?:python|python3|py)\s+[^\s]+\.py(?:\s|$)", lowered))
+        return RuntimeState._verification_scope(command)[0] is not None
+
+    @staticmethod
+    def _verification_scope(command: str) -> tuple[str | None, set[str]]:
+        # Reject shell composites, redirection and arbitrary wrappers. They can write after checking.
+        if re.search(r"[;&|><`$()\n\r]", command):
+            return None, set()
+        try:
+            args = shlex.split(command, posix=False)
+        except ValueError:
+            return None, set()
+        args = [arg.strip('"\'') for arg in args]
+        if not args:
+            return None, set()
+        executable = Path(args[0]).name.casefold()
+        if executable in {"python", "python3", "py", "python.exe", "py.exe"} or executable.startswith("python3."):
+            if len(args) < 3 or args[1] != "-m":
+                return None, set()
+            args = args[2:]
+        name = args[0].casefold()
+        if name in {"pytest", "pytest.exe", "unittest"}:
+            if any(arg.startswith("-") and arg not in {"-q", "-v", "-vv"} for arg in args[1:]):
+                return None, set()
+            targets = [arg for arg in args[1:] if not arg.startswith("-")]
+            return ("workspace_tests", set()) if not targets else ("targeted_tests", set())
+        if name == "compileall":
+            if any(arg.startswith("-") and arg != "-q" for arg in args[1:]):
+                return None, set()
+            paths = {arg.replace("\\", "/") for arg in args[1:] if not arg.startswith("-")}
+            return ("syntax", paths) if paths else (None, set())
+        return None, set()
 
 
 class AgentMemory(Protocol):

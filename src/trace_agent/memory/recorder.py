@@ -77,8 +77,8 @@ class TraceRecorder:
             )
         return result_event_id
 
-    def final(self, trace: TaskTrace, answer: str, status: str) -> str:
-        return self._event(trace, "final_answer", answer, {"status": status})
+    def final(self, trace: TaskTrace, answer: str, status: str, evidence: dict | None = None) -> str:
+        return self._event(trace, "final_answer", answer, {"status": status, **(evidence or {})})
 
     def _event(self, trace: TaskTrace, node_type: str, content: str, metadata: dict[str, Any]) -> str:
         trace.sequence += 1
