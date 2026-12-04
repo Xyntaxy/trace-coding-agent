@@ -4,6 +4,8 @@ import os
 from dataclasses import dataclass
 from pathlib import Path
 
+from .context import ContextBudget
+
 
 @dataclass(frozen=True)
 class Settings:
@@ -16,6 +18,8 @@ class Settings:
     max_output_chars: int = 12_000
     api_timeout: float = 90.0
     api_max_retries: int = 2
+
+    context_budget: ContextBudget = ContextBudget()
 
     @classmethod
     def from_env(cls, workspace: str | Path, max_steps: int = 20) -> "Settings":
@@ -31,6 +35,9 @@ class Settings:
             api_key=api_key,
             base_url=os.getenv("OPENAI_BASE_URL") or None,
             max_steps=max_steps,
+            context_budget=ContextBudget(int(os.getenv('TRACE_CONTEXT_WINDOW', '32768')),
+                                         int(os.getenv('TRACE_MAX_OUTPUT_TOKENS', '2048')),
+                                         int(os.getenv('TRACE_CONTEXT_MARGIN', '256'))),
             api_timeout=float(os.getenv("OPENAI_TIMEOUT", "90")),
             api_max_retries=int(os.getenv("OPENAI_MAX_RETRIES", "2")),
         )

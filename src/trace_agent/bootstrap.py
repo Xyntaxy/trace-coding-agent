@@ -29,6 +29,7 @@ def create_session(
         settings.base_url,
         timeout=settings.api_timeout,
         max_retries=settings.api_max_retries,
+        context_budget=settings.context_budget,
     )
     memory = None
     if memory_mode != "off":

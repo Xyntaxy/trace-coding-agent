@@ -55,7 +55,7 @@ class MemoryService:
         try:
             memories = self.retriever.query(task, limit)
             for memory in memories:
-                self.trace_output(f"[MEMORY RETRIEVED] {memory.as_context()}")
+                self.trace_output(f"[MEMORY RETRIEVED] {memory.node.node_id} score={memory.score:.3f}")
             return memories
         except Exception as exc:
             self.trace_output(f"[MEMORY WARNING] retrieval failed: {exc}")
@@ -96,7 +96,9 @@ class MemoryService:
         try:
             self.recorder.final(current, answer, status, evidence)
             self.store.finish_task(current.task_id, status, utc_now())
-            if self.mode == "full" and status not in {"model_error", "cancelled", "acceptance_failed", "verification_invalidated"}:
+            if self.mode == "full" and status not in {"model_error", "cancelled", "acceptance_failed", "verification_invalidated",
+                                                       "context_budget_exceeded", "context_protocol_error", "context_storage_error",
+                                                       "model_output_limit"}:
                 episode = self.consolidator.consolidate(current, status, evidence)
                 self.trace_output(f"[MEMORY CONSOLIDATED] {episode.node_id}")
             elif self.mode == "full":

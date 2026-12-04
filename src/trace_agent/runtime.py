@@ -68,6 +68,8 @@ class TaskReport:
     model_usage: tuple[ModelUsage | None, ...] = ()
     acceptance: dict[str, Any] = field(default_factory=dict)
 
+    context_steps: tuple[dict[str, Any], ...] = ()
+
     def to_dict(self) -> dict[str, Any]:
         return {
             "session_id": self.session_id,
@@ -76,6 +78,7 @@ class TaskReport:
             "status": self.status,
             "answer": self.answer,
             "steps": self.steps,
+            "context_steps": list(self.context_steps),
             "model_usage": [asdict(usage) if usage is not None else None for usage in self.model_usage],
             "started_at": self.started_at,
             "finished_at": self.finished_at,

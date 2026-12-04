@@ -7,6 +7,8 @@ from time import perf_counter
 from typing import Any, Callable
 
 from .acceptance import ContractRun, TaskContract, fingerprint
+from .context import ContextBudget, ContextError, RecallCandidate, build_context
+from .observations import ObservationStore
 from .llm import ModelClient, ModelUsage
 from .runtime import (
     AgentMemory,
@@ -32,9 +34,16 @@ class AgentSession:
         trace: Callable[[str], None] = print,
         memory: AgentMemory | None = None,
         session_id: str | None = None,
+        context_budget: ContextBudget | None = None,
     ) -> None:
         self.client = client
         self.router = router
+        provider_budget = getattr(client, 'context_budget', None)
+        if context_budget and provider_budget and context_budget != provider_budget:
+            raise ValueError('session and provider context budgets must match')
+        self.context_budget = context_budget or provider_budget or ContextBudget()
+        self.observations = getattr(getattr(router, 'runtime', None), 'observations', None) or ObservationStore()
+        self._context_steps: list[dict] = []
         self.max_steps = max_steps
         self.trace = trace
         self.memory = memory
@@ -92,7 +101,7 @@ class AgentSession:
         elif self._contract_run and self._contract_run.state == "accepted":
             self._contract_run = None
         run = self._contract_run
-        memory_context = ""
+        self._context_steps = []
         if self.memory:
             self.memory.begin_task(task)
             recalled = self.memory.retrieve(task)
@@ -113,28 +122,17 @@ class AgentSession:
                     }
                     for item in recalled
                 ]
-                memory_context = "[RETRIEVED PROJECT MEMORY]\n" + "\n\n".join(
-                    retrieved_memories
-                )
-        if memory_context:
-            self.messages.append(
-                {
-                    "role": "system",
-                    "content": (
-                        memory_context
-                        + "\nUse these as potentially relevant historical observations. "
-                        "Prefer current workspace evidence when they conflict."
-                    ),
-                }
-            )
-        if not run and previous:
-            self.messages.append({"role": "system", "content": "The previous task contract has ended."})
+        candidates = [RecallCandidate.from_evidence(text, evidence)
+                      for text, evidence in zip(retrieved_memories, memory_evidence, strict=True)]
+        contract_text = ''
         if run:
-            self.messages.append({"role": "system", "content":
-                "Caller task contract for this turn: " + run.contract.describe() +
-                ". The runtime independently checks acceptance when you return a final answer."})
+            contract_text = ("Caller task contract: " + run.contract.describe() +
+                             ". The runtime independently checks acceptance when you return a final answer.")
+            if run.goal != task:
+                contract_text += " Original task: " + run.goal
+        user_index = len(self.messages)
         self.messages.append({"role": "user", "content": task})
-        self.trace(f"[USER]\n{task}")
+        self.trace(f"[USER] {len(task)} characters")
 
         if run and len(run.attempts) >= run.contract.max_attempts:
             run.state = "failed"
@@ -145,13 +143,33 @@ class AgentSession:
                     task, step - 1, started_at, executions, retrieved_memories, memory_evidence
                 )
             self.trace(f"\n[STEP {step}]")
+            if step > 1:
+                current, error = RuntimeState.workspace_snapshot(self._workspace)
+                self._turn_changes.update(runtime.reconcile(current, error, step))
             try:
-                message = self.client.complete(self.messages, TOOL_SCHEMAS)
+                messages, manifest = build_context(
+                    self.messages, user_index, contract_text, self._context_state(run),
+                    candidates, TOOL_SCHEMAS, self.context_budget, self.observations,
+                )
+            except ContextError as exc:
+                self._context_steps.append({**exc.manifest, "step": step})
+                self.trace(f"[CONTEXT STOP] {exc}")
+                return self._finish_result(task, str(exc), step-1, exc.status, started_at, executions,
+                                           retrieved_memories, memory_evidence, failed=True, error=str(exc))
+            except OSError as exc:
+                reason = "Cannot store the historical observation: " + type(exc).__name__
+                self._context_steps.append(dict(step=step, sent=False, reason=reason))
+                return self._finish_result(task, reason, step-1, 'context_storage_error', started_at,
+                                           executions, retrieved_memories, memory_evidence, failed=True, error=reason)
+            manifest.update(step=step, sent=True)
+            self._context_steps.append(manifest)
+            try:
+                message = self.client.complete(messages, TOOL_SCHEMAS)
             except Exception as exc:
                 self._turn_model_usage.append(None)
                 answer = summarize_model_error(exc, step)
                 self.messages.append({"role": "assistant", "content": answer})
-                self.trace(f"[MODEL ERROR]\n{answer}")
+                self.trace(f"[MODEL ERROR] step {step}, {type(exc).__name__}")
                 return self._finish_result(
                     task, answer, step, "model_error", started_at, executions,
                     retrieved_memories, memory_evidence, failed=True,
@@ -159,6 +177,16 @@ class AgentSession:
                 )
 
             self._turn_model_usage.append(getattr(message, "usage", None))
+            usage = self._turn_model_usage[-1]
+            if usage and usage.prompt_tokens is not None:
+                manifest.update(actual_prompt_tokens=usage.prompt_tokens,
+                                actual_minus_estimate=usage.prompt_tokens-manifest['estimated_input'])
+            if getattr(message, 'output_truncated', False):
+                manifest['finish_reason'] = 'length'
+                reason = 'Model reached its output limit before completing the response.'
+                self.messages.append({'role': 'system', 'content': reason})
+                return self._finish_result(task, reason, step, 'model_output_limit', started_at, executions,
+                                           retrieved_memories, memory_evidence, failed=True, error=reason)
             assistant_message = message.model_dump(exclude_none=True)
             self.messages.append(assistant_message)
 
@@ -190,18 +218,21 @@ class AgentSession:
                     self.trace(f"[VERIFICATION REQUIRED]\n{reminder}")
                     self.messages.append({"role": "system", "content": reminder})
                     continue
-                self.trace(f"[FINAL]\n{answer}")
+                self.trace(f"[FINAL] {len(answer)} characters")
                 return self._finish_result(
                     task, answer, step, "completed", started_at, executions,
                     retrieved_memories, memory_evidence,
                 )
 
-            for call in message.tool_calls:
+            for index, call in enumerate(message.tool_calls):
                 if self._cancel_requested.is_set():
+                    for pending in message.tool_calls[index:]:
+                        self.messages.append({"role": "tool", "tool_call_id": pending.id,
+                                              "content": '{"ok":false,"error":"Cancelled before execution"}'})
                     return self._cancel_result(
                         task, step, started_at, executions, retrieved_memories, memory_evidence
                     )
-                self.trace(f"[TOOL CALL] {call.function.name} {call.function.arguments}")
+                self.trace(f"[TOOL CALL] {call.function.name} at step {step}")
                 call_event_id = ""
                 if self.memory:
                     call_event_id = self.memory.record_tool_call(
@@ -227,7 +258,7 @@ class AgentSession:
                         tool_started_at, tool_finished_at, duration_ms,
                     )
                 )
-                self.trace(f"[TOOL RESULT] {result}")
+                self.trace(f"[TOOL RESULT] {call.function.name} ok={executions[-1].ok} bytes={len(result.encode())}")
                 if self.memory:
                     self.memory.record_tool_result(
                         step,
@@ -252,6 +283,25 @@ class AgentSession:
             memory_evidence,
             stopped_by_limit=True,
         )
+
+    def _context_state(self, run):
+        state = {}
+        rt = self.runtime
+        if rt.changed_files or rt.snapshot_error:
+            state.update(changed=sorted(rt.changed_files), pending=sorted(rt.pending_files),
+                         verification=rt.verification_status, snapshot_error=rt.snapshot_error)
+            # Keep the latest evidence reference per file and validity, including invalidations.
+            proofs = {}
+            for item in rt.evidence:
+                for path in item['files']:
+                    proofs[(path, item['valid'])] = dict(path=path, turn=item['turn'], step=item['step'],
+                        scope=item['scope'], hash=item['hashes'].get(path), valid=item['valid'])
+            if proofs:
+                state['evidence'] = list(proofs.values())
+        if run and run.attempts:
+            state.update(attempts_used=len(run.attempts), last_acceptance=run.state,
+                         last_feedback=run.reason)
+        return state
 
     def _execute_tool(self, name: str, arguments: str) -> str:
         run = self._contract_run
@@ -292,7 +342,7 @@ class AgentSession:
         run.reason = record.get("error") or record["output"][-3000:] or ("Check passed" if record["passed"] else "Check failed")
         if record.get("timed_out"):
             run.reason = "Acceptance check timed out. " + run.reason
-        self.trace(f"[ACCEPTANCE {run.state.upper()}] {run.reason}")
+        self.trace(f"[ACCEPTANCE {run.state.upper()}] step {step}, attempt {len(run.attempts)}")
         if record["passed"] and run.contract.kind != "read_only":
             covered = set(record["files"]) | runtime.pending_files
             runtime.record_check(record["command"], "task_acceptance", covered, step, self.turn_count,
@@ -405,6 +455,7 @@ class AgentSession:
             verification_status=verification_status,
             acceptance=acceptance,
             model_usage=tuple(self._turn_model_usage),
+            context_steps=tuple(self._context_steps),
             verification_evidence=tuple(
                 {**item, "files": active, "hashes": {p: item["hashes"].get(p) for p in active}}
                 for item in self.runtime.evidence

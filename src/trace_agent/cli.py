@@ -91,6 +91,7 @@ def main() -> None:
             raise SystemExit(serve(session, args.host, args.port))
         raise SystemExit(ChatREPL(session).run())
     result = session.send(args.task, contract=contract)
+    print(result.answer)
     if result.failed:
         raise SystemExit(1)
     raise SystemExit(2 if result.stopped_by_limit else 0)

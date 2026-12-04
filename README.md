@@ -86,7 +86,7 @@ flowchart LR
   end
 
   A <-->|Tool Calling| L[OpenAI-compatible LLM]
-  R --> T[6 个本地工具]
+  R --> T[7 个本地工具]
   T <--> W[(Local Workspace)]
   T -->|Tool Result| S
 
@@ -171,6 +171,7 @@ flowchart TB
 |---|---|
 | `list_files` | 递归列出 Workspace 文件，过滤运行时保留目录 |
 | `read_file` | 读取 UTF-8 文本文件，拒绝越界路径 |
+| `read_observation` | 按字符偏移分页读取已归档的历史工具结果 |
 | `search_code` | 按关键词搜索代码，返回文件、行号和匹配内容 |
 | `write_file` | 创建或覆盖文件，返回前后哈希和 Diff |
 | `replace_text` | 只替换唯一匹配片段；不存在或多处匹配时拒绝写入 |
@@ -311,6 +312,12 @@ python -m pytest -q
 ```
 
 测试覆盖工具读写和路径边界、Agent Loop、修改后验证、Session 多轮上下文、任务报告、Web API、L0–L3 构建、项目隔离、失败证据隔离、跨任务检索和来源图回溯。
+
+## 上下文预算与离线回放
+
+对每条模型线路可设 `TRACE_CONTEXT_WINDOW`（默认 32768）、`TRACE_MAX_OUTPUT_TOKENS`（2048）和 `TRACE_CONTEXT_MARGIN`（256）。窗口减去输出预留和安全余量即单次输入上限。默认值是本地运行配置，请按所用模型的实际限制设置。Chat Completions 请求使用 `max_completion_tokens`。
+
+`/report json` 或 `result.report.context_steps` 可查看每步实际选择、分项估算、历史引用和 Provider 用量差值。`read_observation` 可以按字符偏移取回被压缩的原观察。运行 `PYTHONPATH=src python scripts/context_replay.py --compare` 可在 Linux 临时工作区对比原版 `50724c8`、固定八组窗口及当前策略，并核对关键事实保留率。参见[上下文实施审查](docs/analysis/P03_CONTEXT_MEMORY_AUDIT.md)和[评测记录](docs/analysis/VALIDATION.md)。
 
 ## 项目结构
 
