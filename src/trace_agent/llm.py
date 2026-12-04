@@ -26,11 +26,19 @@ class ModelToolCall:
 
 
 @dataclass(frozen=True)
+class ModelUsage:
+    prompt_tokens: int | None
+    completion_tokens: int | None
+    total_tokens: int | None
+
+
+@dataclass(frozen=True)
 class ModelMessage:
     """Provider-independent assistant message consumed by AgentSession."""
 
     content: str | None = None
     tool_calls: tuple[ModelToolCall, ...] = ()
+    usage: ModelUsage | None = None
 
     def model_dump(self, exclude_none: bool = True) -> dict[str, Any]:
         result: dict[str, Any] = {"role": "assistant"}
@@ -112,4 +120,10 @@ class OpenAIModelClient:
             calls.append(
                 ModelToolCall(call.id, ModelFunction(call.function.name, call.function.arguments))
             )
-        return ModelMessage(content=message.content, tool_calls=tuple(calls))
+        usage = response.usage
+        return ModelMessage(
+            content=message.content,
+            tool_calls=tuple(calls),
+            usage=ModelUsage(usage.prompt_tokens, usage.completion_tokens, usage.total_tokens)
+            if usage is not None else None,
+        )

@@ -57,10 +57,11 @@ function renderReport(report) {
     verified: '改动已有检查证据', partial: '部分改动已检查',
     failed: '检查失败', unverified: '改动尚未检查', not_required: '无待检查改动'
   };
+  const acceptance = {accepted: '已按约定验收', failed: '验收失败', pending: '等待验收', unspecified: '未指定验收条件'};
   const scopes = (report.verification_evidence || []).map(item =>
     `${item.scope}: ${item.files.join(', ')} (${item.command})`).join('\n');
   $('report').className = 'report-grid';
-  $('report').innerHTML = `<div class="metric"><small>任务状态</small><strong class="status-${esc(report.status)}">${esc(report.status)}</strong></div><div class="metric"><small>执行步数</small><strong>${report.steps}</strong></div><div class="metric"><small>改动文件</small><strong>${report.changed_files.length}</strong></div><div class="metric"><small>文件检查状态（不代表任务验收）</small><strong class="${esc(report.verification_status)}">${esc(verificationLabels[report.verification_status] || report.verification_status)}</strong>${scopes ? `<pre>${esc(scopes)}</pre>` : ''}</div>`;
+  $('report').innerHTML = `<div class="metric"><small>任务状态</small><strong class="status-${esc(report.status)}">${esc(report.status)}</strong><small>${esc(acceptance[report.acceptance?.status] || acceptance.unspecified)}</small></div><div class="metric"><small>执行步数</small><strong>${report.steps}</strong></div><div class="metric"><small>改动文件</small><strong>${report.changed_files.length}</strong></div><div class="metric"><small>文件检查状态（不代表任务验收）</small><strong class="${esc(report.verification_status)}">${esc(verificationLabels[report.verification_status] || report.verification_status)}</strong>${scopes ? `<pre>${esc(scopes)}</pre>` : ''}</div>`;
   $('calls').innerHTML = report.tool_executions.length
     ? report.tool_executions.map((item, index) => `<details><summary>${index + 1}. ${esc(item.name)} · ${item.ok ? '成功' : '错误'} · ${Number(item.duration_ms || 0).toFixed(1)} ms</summary><pre>${esc(JSON.stringify({arguments: item.arguments, result: item.result, error: item.error}, null, 2))}</pre></details>`).join('')
     : '<div class="empty">本轮没有工具调用</div>';

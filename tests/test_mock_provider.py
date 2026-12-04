@@ -5,7 +5,7 @@ import httpx
 from openai import OpenAI
 
 from trace_agent.llm import (
-    ModelFunction, ModelMessage, MockModelClient, ModelToolCall, OpenAIModelClient,
+    ModelFunction, ModelMessage, MockModelClient, ModelToolCall, ModelUsage, OpenAIModelClient,
 )
 from trace_agent.session import AgentSession
 from trace_agent.tools import ToolRouter, ToolRuntime
@@ -98,3 +98,42 @@ def test_openai_adapter_and_mock_have_same_wire_messages(monkeypatch):
     assert len(captured) == 2
     assert captured[0]["model"] == "test-model"
     assert captured[0]["tool_choice"] == "auto"
+
+
+def test_gateway_usage_survives_tool_loop_without_entering_messages(tmp_path, monkeypatch):
+    requests = []
+    usage = {"prompt_tokens": 37, "completion_tokens": 12, "total_tokens": 49}
+
+    def handler(request):
+        requests.append(json.loads(request.content))
+        first = len(requests) == 1
+        reply = (ModelMessage(tool_calls=(call("list_files", {}, "list-1"),)) if first
+                 else ModelMessage(content="finished"))
+        return httpx.Response(200, json={
+            "id": "reply", "object": "chat.completion", "created": 0, "model": "test",
+            "choices": [{"index": 0, "finish_reason": "tool_calls" if first else "stop",
+                         "message": reply.model_dump()}],
+            **({"usage": usage} if first else {}),
+        })
+
+    with httpx.Client(transport=httpx.MockTransport(handler)) as transport:
+        with OpenAI(api_key="test-key", base_url="https://example.test/v1", http_client=transport) as sdk:
+            monkeypatch.setattr("trace_agent.llm.OpenAI", lambda **kwargs: sdk)
+            session = AgentSession(OpenAIModelClient("test-key", "test"), ToolRouter(ToolRuntime(tmp_path)))
+            report = session.send("Inspect this directory").report
+            assert report.to_dict()["model_usage"] == [usage, None]
+            assert all("usage" not in m for m in requests[1]["messages"])
+            assert session.send("Finish").report.to_dict()["model_usage"] == [None]
+
+
+def test_model_error_preserves_usage_of_previous_step(tmp_path):
+    client = MockModelClient([
+        ModelMessage(tool_calls=(call("list_files", {}, "list-1"),), usage=ModelUsage(10, 5, 15)),
+        RuntimeError("gateway timed out"),
+    ])
+    session = AgentSession(client, ToolRouter(ToolRuntime(tmp_path)))
+    report = session.send("Inspect").report
+    assert report.status == "model_error"
+    assert report.to_dict()["model_usage"] == [
+        {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15}, None,
+    ]

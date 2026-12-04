@@ -134,7 +134,7 @@ def test_result_contains_structured_task_report_for_changes_and_verification():
                 }
             ),
             json.dumps(
-                {"ok": True, "result": {"command": "pytest", "exit_code": 0}}
+                {"ok": True, "result": {"command": "pytest", "exit_code": 0, "stdout": "1 passed in 0.01s"}}
             ),
         ]
     )

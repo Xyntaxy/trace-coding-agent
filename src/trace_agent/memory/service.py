@@ -3,7 +3,9 @@ from __future__ import annotations
 import hashlib
 import uuid
 from pathlib import Path
-from typing import Callable
+from typing import Any, Callable
+
+from ..runtime import TaskReport
 
 from .consolidator import MemoryConsolidator
 from .models import RetrievedMemory
@@ -81,15 +83,21 @@ class MemoryService:
         except Exception as exc:
             self.trace_output(f"[MEMORY WARNING] tool result record failed: {exc}")
 
-    def finish_task(self, answer: str, status: str) -> None:
+    def finish_report(self, report: TaskReport) -> None:
+        self.finish_task(report.answer, report.status, evidence={
+            "acceptance": report.acceptance, "verification_status": report.verification_status,
+            "verification_evidence": [item for item in report.verification_evidence if item["turn"] == report.turn],
+        })
+
+    def finish_task(self, answer: str, status: str, *, evidence: dict[str, Any] | None = None) -> None:
         if self.current is None:
             return
         current = self.current
         try:
-            self.recorder.final(current, answer, status)
+            self.recorder.final(current, answer, status, evidence)
             self.store.finish_task(current.task_id, status, utc_now())
-            if self.mode == "full" and status not in {"model_error", "cancelled"}:
-                episode = self.consolidator.consolidate(current, status)
+            if self.mode == "full" and status not in {"model_error", "cancelled", "acceptance_failed", "verification_invalidated"}:
+                episode = self.consolidator.consolidate(current, status, evidence)
                 self.trace_output(f"[MEMORY CONSOLIDATED] {episode.node_id}")
             elif self.mode == "full":
                 self.trace_output(

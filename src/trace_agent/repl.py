@@ -109,6 +109,7 @@ class ChatREPL:
                 self.output(
                     f"Task report (turn {report.turn})\n"
                     f"status={report.status}\n"
+                    f"acceptance={getattr(report, 'acceptance', {}).get('status', 'unspecified')}\n"
                     f"steps={report.steps}\n"
                     f"tool_calls={len(report.tool_executions)}\n"
                     f"changed_files={changed}\n"

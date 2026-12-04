@@ -98,3 +98,38 @@ $env:LLM_PROVIDER='mock'
 | docs/architecture/TRACEAGENT_DESIGN.md | 增量接口、状态、预算、恢复与评测设计 |
 | docs/ROADMAP.md | 分阶段验收条件与依赖 |
 | docs/learning/MOCK_PROVIDER.md | 本模块原理、调用链、示例和面试问答 |
+
+## Ubuntu 24.04 原生运行（2026-12-04）
+
+在 `fix/p0-runtime-correctness` 的 `d7eb582` 上直接使用原检出。Ubuntu 24.04.3 以 `ntfs3` 读写挂载数据盘，已实际创建、读取并移除探针文件。Git 索引中的 68 个文件均为 `100644`、LF。初始工作树中 56 个文件为 CRLF，另 12 个为 LF，逐文件移除行尾 CR 后与索引字节完全一致。保留原 `core.filemode=false`，仅在本仓设置 `core.autocrlf=input`。复核时没有配置 Git remote 或上游分支。
+
+在用户目录的 ext4 上用本机 Miniconda Python 创建独立 venv，执行 `python -m pip install -e '.[dev]'`。实测 Python 3.13.11、pytest 8.4.2、openai 2.54.0、SQLite 3.51.0，`pip check` 通过，内存数据库可创建 FTS5 虚表。未发现项目内 Windows venv。历史 `.pytest-tmp`、`.pytest_cache` 和 `__pycache__` 已由 Git 忽略。演示准备脚本使用 PowerShell，包含重建目标目录的操作，本次直接运行两个示例的检查文件。
+
+| 检查 | 实际结果 |
+|---|---|
+| 完整 pytest，修复前，ext4 临时工作区 | 65 passed，1 failed，3.66 s。`search_code` 先返回 `tests/check.py`，已有测试要求首项为 `src/calculator.py` |
+| 排序遍历目录及文件后，`tests/test_tools.py -k search_code` | 2 passed，8 deselected，0.42 s |
+| 完整 pytest，修复后 | ext4 临时工作区 66 passed，3.73 s；NTFS 临时工作区 66 passed，2.88 s |
+| `python examples/mock_provider_demo.py` | ext4 和 NTFS 上均为 `completed`，4 次 Mock 模型调用、2 次工具调用，写入 `answer.py` 并通过 Python 语法编译 |
+| `examples/order_demo` 初始样例 | 2 failed，1 passed。订单总额实际 165、期望 135，折后价实际 120、期望 80 |
+| `examples/demo_project` 初始样例 | 1 failed。`divide(6, 2)` 实际 12、期望 3。两个样例均保留演示用的故障起点 |
+| 安装入口和 Web 资源 | `trace-agent --help` 和 `trace-agent-ui --help` 均退出 0。使用本机 VS Code 内置的 Node v24.22.1 执行 `--check src/trace_agent/web/app.js`，退出 0 |
+
+在仓库根目录激活 Linux venv 后，可用以下 Bash 命令复测。每次新建结果目录可避免 pytest 清理历史 `--basetemp`。如需验证 NTFS，在第一行改用 `results=$(mktemp -d "$PWD/workspace/linux-validation-XXXXXX")`。
+
+```bash
+results=$(mktemp -d)
+export PYTHONDONTWRITEBYTECODE=1
+python -m pytest -q --basetemp "$results/tests" -o cache_dir="$results/cache"
+TMPDIR="$results" python examples/mock_provider_demo.py
+```
+
+本次进程未配置 `OPENAI_API_KEY` 和 `OPENAI_MODEL`，真实模型端到端及多轮交互验收未运行。
+
+## P0.1 · Magpie 真实模型验收（2026-12-04）
+
+Ubuntu 独立环境基线 66 passed（3.79 s）。本机 Magpie 通过 Chat Completions 完成两个独立的真实代码修复：计算器 1 failed → 1 passed，订单 2 failed / 1 passed → 3 passed，验收测试字节一致。真实门禁探针拦截提前完成；一步预算探针停在 `step_limit / unverified`。20 次推理 POST 含 1 次 401；19 个成功响应报告共 30,182 tokens。工程修复为按模型步骤保留可选 usage，新增回归先 2 failed、后 2 passed，最终完整套件 68 passed（3.89 s）。真实模型的二次修复能力尚无本轮样本。详见[线路、用量与任务证据](P01_MAGPIE_ACCEPTANCE.md)及[后续模块与验收标准](P01_NEXT_STEPS.md)。
+
+## P0.2 · 任务级验收与门禁复核（2026-12-04）
+
+基线 68 passed（3.29 s）。旧门禁在 pytest 版本查询、仅收集和全跳过三种实际运行中均给出了 `completed / verified`。本轮增加调用方任务契约、独立的命名断言检查、当前版本证据与失败反馈。28 项新增离线回归通过（5.52 s）；完整测试在 ext4 为 96 passed（9.00 s），在 NTFS 为 96 passed（7.91 s）。原 Mock 示例和 Web JS 语法检查通过。真实推理请求为 0。实现范围、既有限制和下一轮实验预算详见 [P0.2 审查与实施报告](P02_TASK_ACCEPTANCE.md)。

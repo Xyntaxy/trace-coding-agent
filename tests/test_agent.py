@@ -149,7 +149,7 @@ def test_agent_requires_verification_after_file_change():
     router = ScriptedRouter(
         [
             '{"ok":true,"result":{"path":"app.py","changed":true}}',
-            '{"ok":true,"result":{"command":"pytest","exit_code":0}}',
+            '{"ok":true,"result":{"command":"pytest","exit_code":0,"stdout":"1 passed in 0.01s"}}',
         ]
     )
 
