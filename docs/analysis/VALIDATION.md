@@ -133,3 +133,7 @@ Ubuntu 独立环境基线 66 passed（3.79 s）。本机 Magpie 通过 Chat Comp
 ## P0.2 · 任务级验收与门禁复核（2026-12-04）
 
 基线 68 passed（3.29 s）。旧门禁在 pytest 版本查询、仅收集和全跳过三种实际运行中均给出了 `completed / verified`。本轮增加调用方任务契约、独立的命名断言检查、当前版本证据与失败反馈。28 项新增离线回归通过（5.52 s）；完整测试在 ext4 为 96 passed（9.00 s），在 NTFS 为 96 passed（7.91 s）。原 Mock 示例和 Web JS 语法检查通过。真实推理请求为 0。实现范围、既有限制和下一轮实验预算详见 [P0.2 审查与实施报告](P02_TASK_ACCEPTANCE.md)。
+
+## P0.2 收尾与 P0.3 开发准备（2026-12-04）
+
+原 21 个候选文件基线 96 passed（8.76 s）；最终完整复测 96 passed（8.77 s）。本机 Magpie 的 `volcengine/doubao-seed-2.1-lite` 完成订单、计算器和整数分摊三项任务，使用 14/18 次推理 POST、31,421 tokens，三项均在首次独立契约验收时通过；在全新 pristine 副本上的外部复测分别为 7、6、6 项通过。真实失败反馈与预算耗尽未发生，五项相关离线控制另测通过。仓库外探针复现大小写项目标识碰撞、过时记忆标签、BM25 次序反转及取消后工具结果缺口。未修改运行时代码。详见[逐任务与提交范围](P02_REAL_MODEL_ACCEPTANCE.md)、[Context / Memory 源码审查](P03_CONTEXT_MEMORY_AUDIT.md)及[P0.3 增量计划](P03_IMPLEMENTATION_PLAN.md)。
