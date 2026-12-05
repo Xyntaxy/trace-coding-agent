@@ -4,6 +4,7 @@ from copy import deepcopy
 from dataclasses import dataclass
 from typing import Any, Protocol
 
+from httpx import Client as HttpClient
 from openai import OpenAI
 
 from .context import ContextBudget
@@ -100,12 +101,14 @@ class OpenAIModelClient:
         timeout: float = 90.0,
         max_retries: int = 2,
         context_budget: ContextBudget = ContextBudget(),
+        http_client: HttpClient | None = None,
     ) -> None:
         self.client = OpenAI(
             api_key=api_key,
             base_url=base_url,
             timeout=timeout,
             max_retries=max_retries,
+            http_client=http_client,
         )
         self.model = model
         self.context_budget = context_budget

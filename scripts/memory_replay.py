@@ -44,13 +44,13 @@ def baseline(directory):
     sys.modules[module.__name__] = module
 
 
-def seed(service, model, workspace, other):
-    files = {path: value for _, path, value, _, _ in ROWS if value not in ('retired', 'foreign')}
+def seed(service, model, workspace, other, rows=ROWS, stale_ids=('old',)):
+    files = {path: value for node, path, value, _, _ in rows if node not in (*stale_ids, 'foreign')}
     files['core/retired.py'] = 'retired'
     for path, value in files.items():
         (workspace / path).parent.mkdir(exist_ok=True, parents=True)
         (workspace / path).write_text(value)
-    for id_, path, value, text, symbol in ROWS:
+    for id_, path, value, text, symbol in rows:
         # Project names differ only in case. Separate tasks have distinct L0 evidence.
         owner = other if id_ == 'foreign' else service
         task = 'prior-' + id_
@@ -129,6 +129,7 @@ class FollowRegistry:
 
 
 def longitudinal(root, service_type, arm, changed):
+    start = time.perf_counter()
     root.mkdir()
     for path, text in [('old.txt','one'), ('new.txt','two'), ('registry.py','# initial')]:
         (root/path).write_text(text)
@@ -152,12 +153,12 @@ def longitudinal(root, service_type, arm, changed):
     hits = select(arm, reopen(), query)
     consumer = new_session(FollowRegistry(), FrozenRecall(hits))
     result = consumer.send(query, contract=check('answer.txt', expected)).report
-    return dict(producer=initial.acceptance['status'], accepted=result.acceptance['status'],
+    return dict(status=result.status, elapsed_ms=round(1000*(time.perf_counter()-start), 2), producer=initial.acceptance['status'], accepted=result.acceptance['status'],
                 scored=(root/'answer.txt').read_text()==expected, tools=len(result.tool_executions),
                 requests=len(result.context_steps), injected=[h.node.node_type for h in hits])
 
 
-def run_arm(directory, arm):
+def run_arm(directory, arm, *, records=ROWS, queries=QUERIES, stale_ids=('old',), run_paired=True):
     prefix = 'baseline_agent' if arm == 'B1' else 'trace_agent'
     Service = importlib.import_module(prefix + '.memory.service').MemoryService
     model = importlib.import_module(prefix + '.memory.models')
@@ -169,10 +170,10 @@ def run_arm(directory, arm):
     db = directory / 'history.db'
     def open_service(path):
         return Service(path, database=db, trace=lambda _: None)
-    files = seed(open_service(workspace), model, workspace, open_service(other_root))
+    files = seed(open_service(workspace), model, workspace, open_service(other_root), records, stale_ids)
     size = db.stat().st_size
     rows = []
-    for query, labels, expected in QUERIES:
+    for query, labels, expected in queries:
         memory = open_service(workspace)
         start = time.perf_counter_ns()
         hits = select(arm, memory, query)
@@ -183,15 +184,15 @@ def run_arm(directory, arm):
         ranks = [i for i, id_ in enumerate(ids, 1) if id_ in labels]
         # Duplicates denote one relevant fact and cannot contribute two hits.
         sent = [v['node_id'] for step in report.context_steps for v in step['memory_views'] if v['visible_estimate']]
-        rows.append(dict(query=query, ids=ids, recall=int(bool(ranks)), precision=int(bool(ranks))/K,
+        rows.append(dict(status=report.status, elapsed_ms=round((time.perf_counter_ns()-start)/1e6, 2), query=query, ids=ids, recall=int(bool(ranks)), precision=int(bool(ranks))/K,
                          rr=1/ranks[0] if ranks else 0, positive=bool(labels), sent=sent,
                          accepted=report.acceptance['status'], scored=report.answer == files.get(expected, 'unknown'),
                          requests=len(report.context_steps), tools=len(report.tool_executions), ms=round(elapsed, 3)))
     positive = [r for r in rows if r['positive']]
     sent = [i for r in rows for i in r['sent']]
-    paired = {name: longitudinal(directory / name, Service, arm, changed) for name, changed in [('stable', False), ('changed', True)]}
+    paired = {name: longitudinal(directory / name, Service, arm, changed) for name, changed in [('stable', False), ('changed', True)]} if run_paired else {}
     return dict(rows=rows, paired=paired, **{key: statistics.mean(r[key] for r in positive) for key in ('recall','precision','rr')},
-                stale=sent.count('old'), foreign=sent.count('foreign'), injected=len(sent),
+                stale=sum(i in stale_ids for i in sent), foreign=sent.count('foreign'), injected=len(sent),
                 score=sum(r['scored'] for r in rows), median_ms=statistics.median(r['ms'] for r in rows), seed_bytes=size)
 
 

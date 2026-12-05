@@ -4,6 +4,7 @@ import json
 import os
 import subprocess
 import sys
+import time
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -113,6 +114,7 @@ def measure(client, reports, contract, tasks, independent, extra_facts):
             expected.extend(extra_facts.get(len(facts)+1, ()))
             facts.append(expected)
     retained = opportunities = 0
+    request_facts = []
     for (messages, schemas), expected in zip(client.calls, facts, strict=True):
         totals.append(8 + size(schemas) + sum(map(size, messages)))
         seen, pending = set(), set()
@@ -133,12 +135,13 @@ def measure(client, reports, contract, tasks, independent, extra_facts):
         protocol &= not pending
         present = [any(m['role'] == role and fact in (m.get('content') or '') for m in messages)
                    for role, fact in expected]
+        request_facts.append(present)
         goals &= all(present[:2])
         retained += sum(present)
         opportunities += len(expected)
     raw = [e.result for report in reports for e in report.tool_executions]
     last = reports[-1]
-    return dict(requests=len(totals), peak=max(totals), cumulative=sum(totals), tool_bytes=raw_bytes,
+    return dict(requests=len(totals), tool_calls=len(raw), input_estimates=totals, request_facts=request_facts, peak=max(totals), cumulative=sum(totals), tool_bytes=raw_bytes,
                 repeated_tool_bytes=duplicate_bytes, protocol=protocol, goal_and_contract=goals,
                 raw_results_sha256=hashlib.sha256(json.dumps(raw, sort_keys=True).encode()).hexdigest(),
                 attempts=[a['passed'] for report in reports for a in report.acceptance['attempts']], status=last.status,
@@ -151,8 +154,13 @@ def measure(client, reports, contract, tasks, independent, extra_facts):
 def collect(client_type=MockModelClient):
     with TemporaryDirectory() as directory:
         root = Path(directory)
-        return {'inspect': replay(root/'inspect', False, client_type), 'repair': replay(root/'repair', True, client_type),
-                'history': long_session(root/'history', client_type), 'versions': versions(root/'versions', client_type)}
+        results = {}
+        for name, fn, args in [('inspect', replay, (False,)), ('repair', replay, (True,)),
+                               ('history', long_session, ()), ('versions', versions, ())]:
+            start = time.monotonic()
+            results[name] = fn(root/name, *args, client_type)
+            results[name]['elapsed_ms'] = round(1000*(time.monotonic()-start), 2)
+        return results
 
 
 def compare():
