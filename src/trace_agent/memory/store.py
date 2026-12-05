@@ -342,6 +342,12 @@ class SQLiteMemoryStore:
             db.execute('INSERT OR IGNORE INTO observation_blobs VALUES (?,?)', (digest, text))
             db.execute('INSERT INTO source_observations VALUES (?,?)', (node_id, digest))
 
+    def original_intact(self, node_id):
+        with self._connection() as db:
+            row = db.execute('SELECT digest,body FROM source_observations JOIN observation_blobs USING(digest) '
+                             'WHERE node_id=?', (node_id,)).fetchone()
+        return bool(row and hashlib.sha256(row['body'].encode()).hexdigest() == row['digest'])
+
     def source_page(self, project_id, ref, offset, length):
         if type(offset) is not int or offset < 0 or type(length) is not int or not 1 <= length <= 4000:
             raise ValueError('invalid source page bounds')

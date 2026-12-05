@@ -46,10 +46,13 @@ class ObservationStore:
         self.pool_limit = capacity_setting('TRACE_OBSERVATION_POOL_BYTES', 512 * 1024**2)
         self.max_bytes = capacity_setting('TRACE_OBSERVATION_MAX_BYTES', 64 * 1024**2)
         self.used_bytes = 0
+        self.before_save = None
         self.source_reader = None
         self._refs: set[str] = set()
 
     def save(self, text: str) -> str:
+        if self.before_save:
+            self.before_save(text)
         data = text.encode('utf-8')
         ref = hashlib.sha256(data).hexdigest()
         if ref not in self._refs:
@@ -113,3 +116,21 @@ class ObservationStore:
             page = stream.read(length)
             more = bool(stream.read(1))
         return dict(ref=ref, offset=offset, content=page, next_offset=offset+len(page) if more else None)
+
+    def references(self):
+        return sorted(self._refs)
+
+    def restore_references(self, refs):
+        size = 0
+        for ref in refs:
+            if not isinstance(ref, str) or not re.fullmatch('[0-9a-f]{64}', ref):
+                raise ValueError('invalid observation reference')
+            data = (self.root / ref).read_bytes()
+            if hashlib.sha256(data).hexdigest() != ref:
+                raise ValueError('observation checksum mismatch')
+            size += len(data)
+        if size > self.max_bytes:
+            raise ValueError('referenced observations exceed capacity')
+        self.directory = self.root
+        self._refs = set(refs)
+        self.used_bytes = size

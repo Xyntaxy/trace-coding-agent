@@ -3,10 +3,12 @@ from __future__ import annotations
 import json
 import threading
 import uuid
+from contextlib import nullcontext
 from dataclasses import asdict
 from time import perf_counter
 from typing import Any, Callable
 
+from . import checkpoint
 from .acceptance import ContractRun, TaskContract, fingerprint
 from .context import ContextBudget, ContextError, RecallCandidate, build_context
 from .observations import ObservationStore, capacity_setting, compact
@@ -45,6 +47,11 @@ class AgentSession:
             raise ValueError('session and provider context budgets must match')
         self.context_budget = context_budget or provider_budget or ContextBudget()
         self.observations = getattr(getattr(router, 'runtime', None), 'observations', None) or ObservationStore()
+        self._journal = None
+        self._pause_requested = threading.Event()
+        self._active_turn = None
+        self._unfinished_id = None
+        self.checkpoint_id = None
         self._context_steps: list[dict] = []
         self.max_steps = max_steps
         self.trace = trace
@@ -72,18 +79,35 @@ class AgentSession:
         initial, error = RuntimeState.workspace_snapshot(self._workspace)
         self.runtime.reconcile(initial, error)
 
-    def send(self, task: str, *, contract: TaskContract | None = None) -> AgentResult:
+    def send(self, task: str, *, contract: TaskContract | None = None, checkpoint_id: str | None = None) -> AgentResult:
         if not self._send_lock.acquire(blocking=False):
             raise RuntimeError("agent session already has a running turn")
         try:
-            return self._send(task, contract)
+            if self._unfinished_id:
+                raise checkpoint.CheckpointError('resume the unfinished checkpoint first')
+            if checkpoint_id is None:
+                self.checkpoint_id = None
+                return self._send(task, contract)
+            self._journal = checkpoint.Journal(self._workspace, checkpoint_id)
+            with self._journal.writer():
+                if self._journal.path.exists():
+                    raise checkpoint.CheckpointError('checkpoint ID already exists; use resume')
+                self._check_provider()
+                self.checkpoint_id = checkpoint_id
+                self._journal.check_text(task)
+                if contract:
+                    self._journal.check_text(compact(asdict(contract)))
+                self._pause_requested.clear()
+                return self._send(task, contract)
         finally:
+            self._journal = None
+            self.observations.before_save = None
             self._send_lock.release()
 
     def _send(self, task: str, contract: TaskContract | None) -> AgentResult:
         if self.closed:
             raise RuntimeError("agent session is closed")
-        if len(self.report_history) >= self.max_history_turns:
+        if self.turn_count >= self.max_history_turns:
             raise RuntimeError('session history capacity reached; start another session (history retained)')
         if not task.strip():
             raise ValueError("task must not be empty")
@@ -94,8 +118,6 @@ class AgentSession:
         self._cancel_requested.clear()
         started_at = utc_timestamp()
         executions: list[ToolExecution] = []
-        retrieved_memories: list[str] = []
-        memory_evidence: list[dict[str, Any]] = []
         runtime = self.runtime
         self._turn_changes = set()
         self._turn_model_usage.clear()
@@ -114,29 +136,59 @@ class AgentSession:
         contract_id = fingerprint(asdict(run.contract)) if run else None
         self._retrieval_trace = {}
         recalled = []
-        if self.memory:
-            self.memory.begin_task(task)
-            if hasattr(self.memory, 'retrieve_with_trace'):
-                recalled, self._retrieval_trace = self.memory.retrieve_with_trace(task, snapshot=current, contract=contract_id)
-            else:
-                recalled = self.memory.retrieve(task)
-            if recalled:
-                retrieved_memories = [item.as_context() for item in recalled]
-                memory_evidence = [
-                    item.as_evidence()
-                    if hasattr(item, "as_evidence")
-                    else {
-                        "node_id": "unknown",
-                        "layer": "unknown",
-                        "node_type": "memory",
-                        "content": item.as_context(),
-                        "score": 0.0,
-                        "verified": False,
-                        "entities": [],
-                        "trace": [],
-                    }
-                    for item in recalled
-                ]
+        transaction = self.memory.store.transaction(write=True) if self.memory and self._journal else nullcontext()
+        with transaction as db:
+            if self.memory:
+                self.memory.begin_task(task)
+                if hasattr(self.memory, 'retrieve_with_trace'):
+                    recalled, self._retrieval_trace = self.memory.retrieve_with_trace(task, snapshot=current, contract=contract_id)
+                else:
+                    recalled = self.memory.retrieve(task)
+            user_index = len(self.messages)
+            self.messages.append({"role": "user", "content": task})
+            self.trace(f"[USER] {len(task)} characters")
+            self._active_turn = dict(task=task, started=started_at, executions=executions, records=[],
+                                     index=user_index, recalled=recalled)
+            initial_error = None
+            try:
+                self._save('ready', 0, transaction=db)
+            except checkpoint.CheckpointError as exc:
+                # Commit a refusal together with its memory task before returning the error.
+                if not self._journal or not self._journal.revision:
+                    raise
+                initial_error = exc
+        if initial_error:
+            raise initial_error
+        if self._journal and db is not None:
+            self.trace(f'[CHECKPOINT] ready step=0 rev={self._journal.revision}')
+        return self._drive(0)
+
+    def _drive(self, used, phase='ready', inflight=None):
+        turn = self._active_turn
+        task, started_at, executions = turn['task'], turn['started'], turn['executions']
+        user_index, recalled = turn['index'], turn['recalled']
+        runtime = self.runtime
+        current = runtime.snapshot
+        run = self._contract_run
+        contract_id = fingerprint(asdict(run.contract)) if run else None
+        retrieved_memories, memory_evidence = [], []
+        if recalled:
+            retrieved_memories = [item.as_context() for item in recalled]
+            memory_evidence = [
+                item.as_evidence()
+                if hasattr(item, "as_evidence")
+                else {
+                    "node_id": "unknown",
+                    "layer": "unknown",
+                    "node_type": "memory",
+                    "content": item.as_context(),
+                    "score": 0.0,
+                    "verified": False,
+                    "entities": [],
+                    "trace": [],
+                }
+                for item in recalled
+            ]
         candidates = [RecallCandidate.from_evidence(text, evidence)
                       for text, evidence in zip(retrieved_memories, memory_evidence, strict=True)]
         contract_text = ''
@@ -145,14 +197,24 @@ class AgentSession:
                              ". The runtime independently checks acceptance when you return a final answer.")
             if run.goal != task:
                 contract_text += " Original task: " + run.goal
-        user_index = len(self.messages)
-        self.messages.append({"role": "user", "content": task})
-        self.trace(f"[USER] {len(task)} characters")
-
+        if phase == 'accepted' and run.state == 'accepted':
+            return self._finish_result(task, self.messages[-1].get('content') or 'Task finished.', used,
+                'completed', started_at, executions, retrieved_memories, memory_evidence)
+        if phase == 'tools_ready':
+            stop = self._execute_group(inflight['assistant'], used)
+            if stop:
+                return self._group_stop(stop, task, used, started_at, executions, retrieved_memories, memory_evidence)
+        if phase == 'model_started':
+            self._turn_model_usage.append(None)
+            self.messages.append({'role':'system','content':'Prior inference was interrupted. Its budget slot is consumed.'})
+            self._save('ready', used)
         if run and len(run.attempts) >= run.contract.max_attempts:
             run.state = "failed"
-            return self._reject_contract(task, 0, started_at, executions, retrieved_memories, memory_evidence)
-        for step in range(1, self.max_steps + 1):
+            return self._reject_contract(task, used, started_at, executions, retrieved_memories, memory_evidence)
+        for step in range(used + 1, self.max_steps + 1):
+            if self._pause_requested.is_set() and self._journal:
+                self._save('paused', step-1)
+                raise checkpoint.Paused(self._journal.task_id)
             if self._cancel_requested.is_set():
                 return self._cancel_result(
                     task, step - 1, started_at, executions, retrieved_memories, memory_evidence
@@ -162,7 +224,7 @@ class AgentSession:
                 current, error = RuntimeState.workspace_snapshot(self._workspace)
                 self._turn_changes.update(runtime.reconcile(current, error, step))
             excluded = {}
-            if step > 1 and self._retrieval_trace:
+            if self._retrieval_trace:
                 workspace_hash = fingerprint(current) if current is not None else None
                 for rank, item in enumerate(recalled):
                     validity, _ = assess(item.node, item.trace, current, workspace_hash, contract_id)
@@ -185,6 +247,7 @@ class AgentSession:
                                            executions, retrieved_memories, memory_evidence, failed=True, error=reason)
             manifest.update(step=step, sent=True)
             self._context_steps.append(manifest)
+            self._save('model_started', step)
             try:
                 message = self.client.complete(messages, TOOL_SCHEMAS)
             except Exception as exc:
@@ -210,6 +273,12 @@ class AgentSession:
                 return self._finish_result(task, reason, step, 'model_output_limit', started_at, executions,
                                            retrieved_memories, memory_evidence, failed=True, error=reason)
             assistant_message = message.model_dump(exclude_none=True)
+            if self._journal:
+                try:
+                    self._journal.check_text(compact(assistant_message))
+                except checkpoint.CheckpointError:
+                    self._journal.block(step, 'sensitive model response', self.max_steps)
+                    raise
             self.messages.append(assistant_message)
 
             if not message.tool_calls:
@@ -220,6 +289,7 @@ class AgentSession:
                 if self._cancel_requested.is_set():
                     return self._cancel_result(task, step, started_at, executions, retrieved_memories, memory_evidence)
                 if run:
+                    self._save('checking', step)
                     self._check_contract(run, step)
                     if self._cancel_requested.is_set():
                         run.state = "pending"
@@ -229,7 +299,9 @@ class AgentSession:
                             return self._reject_contract(task, step, started_at, executions,
                                                          retrieved_memories, memory_evidence)
                         self.messages.append({"role": "system", "content": "Task acceptance failed: " + run.reason})
+                        self._save('ready', step)
                         continue
+                    self._save('accepted', step)
                 elif runtime.workspace_dirty:
                     reminder = (
                         "Runtime verification required: files were modified at step "
@@ -239,6 +311,7 @@ class AgentSession:
                     )
                     self.trace(f"[VERIFICATION REQUIRED]\n{reminder}")
                     self.messages.append({"role": "system", "content": reminder})
+                    self._save('ready', step)
                     continue
                 self.trace(f"[FINAL] {len(answer)} characters")
                 return self._finish_result(
@@ -246,50 +319,14 @@ class AgentSession:
                     retrieved_memories, memory_evidence,
                 )
 
-            for index, call in enumerate(message.tool_calls):
-                if self._cancel_requested.is_set():
-                    for pending in message.tool_calls[index:]:
-                        self.messages.append({"role": "tool", "tool_call_id": pending.id,
-                                              "content": '{"ok":false,"error":"Cancelled before execution"}'})
-                    return self._cancel_result(
-                        task, step, started_at, executions, retrieved_memories, memory_evidence
-                    )
-                self.trace(f"[TOOL CALL] {call.function.name} at step {step}")
-                call_event_id = ""
-                if self.memory:
-                    call_event_id = self.memory.record_tool_call(
-                        step, call.id, call.function.name, call.function.arguments
-                    )
-                tool_started_at = utc_timestamp()
-                tool_started = perf_counter()
-                before, before_error = RuntimeState.workspace_snapshot(self._workspace)
-                self._turn_changes.update(runtime.reconcile(before, before_error, step))
-                result = self._execute_tool(call.function.name, call.function.arguments)
-                after, after_error = RuntimeState.workspace_snapshot(self._workspace)
-                changed_paths = runtime.reconcile(after, after_error, step)
-                self._turn_changes.update(changed_paths)
-                duration_ms = round((perf_counter() - tool_started) * 1000, 3)
-                tool_finished_at = utc_timestamp()
-                result = runtime.observe(
-                    step, call.function.name, call.function.arguments, result, changed_paths,
-                    turn=self.turn_count, cwd=str(self._workspace or ""),
-                )
-                executions.append(
-                    self._tool_execution(
-                        step, call.id, call.function.name, call.function.arguments, result,
-                        tool_started_at, tool_finished_at, duration_ms,
-                    )
-                )
-                self.trace(f"[TOOL RESULT] {call.function.name} ok={executions[-1].ok} bytes={len(result.encode())}")
-                if self.memory:
-                    self.memory.record_tool_result(
-                        step,
-                        call.id,
-                        call.function.name,
-                        result,
-                        call_event_id,
-                    )
-                self.messages.append({"role": "tool", "tool_call_id": call.id, "content": result})
+            assistant = len(self.messages)-1
+            if self._journal and not checkpoint.valid_calls(assistant_message):
+                return self._finish_result(task, 'Invalid tool declarations', step, 'context_protocol_error',
+                    started_at, executions, retrieved_memories, memory_evidence, failed=True)
+            self._save('tools_ready', step, {'assistant':assistant})
+            stop = self._execute_group(assistant, step)
+            if stop:
+                return self._group_stop(stop, task, step, started_at, executions, retrieved_memories, memory_evidence)
 
         answer = f"Stopped after reaching the {self.max_steps}-step runtime limit."
         self.messages.append({"role": "assistant", "content": answer})
@@ -305,6 +342,155 @@ class AgentSession:
             memory_evidence,
             stopped_by_limit=True,
         )
+
+    def _execute_group(self, assistant, step):
+        calls = self.messages[assistant]['tool_calls']
+        runtime = self.runtime
+        executions = self._active_turn['executions']
+        resolved = len(self.messages)-assistant-1
+        for index in range(resolved, len(calls)):
+            call = calls[index]
+            call_id, name, arguments = call['id'], call['function']['name'], call['function']['arguments']
+            cancelled = self._cancel_requested.is_set()
+            if cancelled or (self._journal and len(executions) >= self._journal.tool_limit):
+                reason = 'Cancelled before execution' if cancelled else 'Tool budget exhausted before execution'
+                for pending in calls[index:]:
+                    self.messages.append({"role": "tool", "tool_call_id": pending['id'],
+                                          "content": json.dumps(dict(ok=False,error=reason))})
+                return 'cancelled' if cancelled else 'tool_limit'
+            self.trace(f"[TOOL CALL] {name} at step {step}")
+            self._save('tool_started', step, {'assistant':assistant,'ordinal':index,'id':call_id,'name':name})
+            call_event_id = ""
+            if self.memory:
+                call_event_id = self.memory.record_tool_call(
+                    step, call_id, name, arguments
+                )
+            tool_started_at = utc_timestamp()
+            tool_started = perf_counter()
+            before, before_error = RuntimeState.workspace_snapshot(self._workspace)
+            self._turn_changes.update(runtime.reconcile(before, before_error, step))
+            result = self._execute_tool(name, arguments)
+            after, after_error = RuntimeState.workspace_snapshot(self._workspace)
+            changed_paths = runtime.reconcile(after, after_error, step)
+            self._turn_changes.update(changed_paths)
+            duration_ms = round((perf_counter() - tool_started) * 1000, 3)
+            tool_finished_at = utc_timestamp()
+            result = runtime.observe(
+                step, name, arguments, result, changed_paths,
+                turn=self.turn_count, cwd=str(self._workspace or ""),
+            )
+            executions.append(
+                self._tool_execution(
+                    step, call_id, name, arguments, result,
+                    tool_started_at, tool_finished_at, duration_ms,
+                )
+            )
+            self.trace(f"[TOOL RESULT] {name} ok={executions[-1].ok} bytes={len(result.encode())}")
+            if self._journal:
+                self._journal.check_text(result)
+            if self.memory:
+                self.memory.record_tool_result(
+                    step,
+                    call_id,
+                    name,
+                    result,
+                    call_event_id,
+                )
+            self.messages.append({"role": "tool", "tool_call_id": call_id, "content": result})
+            if self._journal:
+                self._active_turn['records'].append(dict(step=step, assistant=assistant, ordinal=index,
+                    result=len(self.messages)-1, started_at=tool_started_at, finished_at=tool_finished_at,
+                    duration_ms=duration_ms, source=self.memory.current.event_ids[-1] if self.memory else None))
+            self._save('tools_ready' if index+1 < len(calls) else 'ready', step,
+                       {'assistant':assistant} if index+1 < len(calls) else None)
+
+        return False
+
+    def _group_stop(self, stop, task, step, started_at, executions, retrieved_memories, memory_evidence):
+        if stop == 'cancelled':
+            return self._cancel_result(task, step, started_at, executions, retrieved_memories, memory_evidence)
+        answer = 'Stopped after exhausting the task tool-call budget.'
+        self.messages.append(dict(role='assistant', content=answer))
+        return self._finish_result(task, answer, step, stop, started_at, executions, retrieved_memories,
+                                   memory_evidence, stopped_by_limit=True)
+
+    def _check_provider(self):
+        key = getattr(getattr(self.client,'client',None),'api_key',None)
+        self._journal.check_text = lambda text: checkpoint.safe_text(text,key)
+        self.observations.before_save = self._journal.check_text
+        if self.memory and not hasattr(self.memory,'store'):
+            raise checkpoint.CheckpointError('checkpoint requires SQLite-backed memory or memory off')
+        if getattr(getattr(self.client, 'client', None), 'max_retries', 0) != 0:
+            raise checkpoint.CheckpointError('checkpointed inference requires OPENAI_MAX_RETRIES=0')
+
+    def _save(self, phase, step, inflight=None, *, transaction=None):
+        if self._journal:
+            try:
+                state = checkpoint.snapshot(self, phase, step, inflight)
+                self._journal.save(phase, step, state, transaction=transaction)
+            except checkpoint.CheckpointError as exc:
+                initial = dict(session=self.session_id, turn=self.turn_count)
+                if self.memory and self.memory.current:
+                    initial['memory'] = dict(task=self.memory.current.task_id, project=self.memory.project_id,
+                                             path=str(self.memory.store.path.resolve()))
+                self._journal.block(step, str(exc), self.max_steps, transaction=transaction, initial=initial)
+                self._unfinished_id = self._journal.task_id
+                raise
+            self._unfinished_id = self._journal.task_id
+            if transaction is None:
+                self.trace(f'[CHECKPOINT] {phase} step={step} rev={self._journal.revision}')
+
+    def request_pause(self):
+        if not self._journal or not self._send_lock.locked():
+            return False
+        self._pause_requested.set()
+        return True
+
+    def resume(self, task_id):
+        if not self._send_lock.acquire(blocking=False):
+            raise checkpoint.CheckpointError('session busy')
+        try:
+            if self.closed or (self.turn_count and self._unfinished_id != task_id):
+                raise checkpoint.CheckpointError('resume requires a fresh session or its own interrupted turn')
+            self._journal = checkpoint.Journal(self._workspace, task_id)
+            with self._journal.writer():
+                data = self._journal.load()
+                phase, step = data['phase'], data['step']
+                if phase in {'terminal','tool_started','checking','blocked'}:
+                    raise checkpoint.CheckpointError(f'cannot resume at {phase}; inspect checkpoint')
+                self._check_provider()
+                try:
+                    checkpoint.restore(self, data)
+                except (KeyError, ValueError, TypeError, IndexError, OSError) as exc:
+                    raise checkpoint.CheckpointError('invalid checkpoint state or missing evidence') from exc
+                self._unfinished_id = self.checkpoint_id = task_id
+                self._pause_requested.clear()
+                self._cancel_requested.clear()
+                current, error = RuntimeState.workspace_snapshot(self._workspace)
+                if error or current is None:
+                    raise checkpoint.CheckpointError('workspace snapshot unavailable')
+                changed = self.runtime.reconcile(current, step=step)
+                self._turn_changes.update(changed)
+                run = self._contract_run
+                if changed and run:
+                    for attempt in run.attempts:
+                        if attempt.get('fingerprint') != fingerprint(current):
+                            attempt['valid'] = False
+                    if run.state == 'accepted':
+                        run.state, run.reason = 'pending', 'Workspace changed since acceptance.'
+                if changed and phase == 'tools_ready':
+                    # The unsent suffix was planned against another workspace version.
+                    cursor = data['state']['inflight']['assistant']
+                    calls = self.messages[cursor]['tool_calls']
+                    for call in calls[len(self.messages)-cursor-1:]:
+                        self.messages.append(dict(role='tool',tool_call_id=call['id'],
+                            content='{"ok":false,"error":"Skipped before execution: workspace changed"}'))
+                    phase = 'ready'
+                return self._drive(step,phase,data['state']['inflight'])
+        finally:
+            self._journal = None
+            self.observations.before_save = None
+            self._send_lock.release()
 
     def _context_state(self, run):
         state = {}
@@ -490,8 +676,30 @@ class AgentSession:
             ),
             error=error,
         )
-        if self.memory:
-            finish_report = getattr(self.memory, "finish_report", None)
+        if self._journal:
+            memory_task = getattr(getattr(self.memory, 'current', None), 'task_id', None)
+            terminal = dict(status=status, verification=verification_status, acceptance=acceptance['status'],
+                reason=status, session=self.session_id, turn=self.turn_count, memory_task=memory_task,
+                task_digest=checkpoint.digest(task), contract_hash=fingerprint(asdict(run.contract)) if run else None,
+                workspace_fingerprint=report.workspace_fingerprint, pending=sorted(self.runtime.pending_files),
+                attempts=[{k: a.get(k) for k in ('step','turn','passed','valid','fingerprint','timed_out')}
+                          for a in acceptance.get('attempts',[])],
+                tool_results=[dict(id=e.call_id, name=e.name, ok=e.ok, timed_out=e.result.get('timed_out',False))
+                              for e in executions],
+                budget=dict(max_steps=self.max_steps, remaining=self.max_steps-len(self._turn_model_usage),
+                            attempts_used=len(run.attempts) if run else 0, tool_limit=self._journal.tool_limit,
+                            tools_started=len(executions), retries=0))
+            transaction = self.memory.store.transaction(write=True) if self.memory else nullcontext()
+            with transaction as db:
+                if self.memory:
+                    self.memory.finish_report(report)
+                    row = db.execute('SELECT status FROM tasks WHERE task_id=?', (memory_task,)).fetchone()
+                    if not row or row[0] != status:
+                        raise checkpoint.CheckpointError('memory finalization incomplete')
+                self._journal.save('terminal', steps, terminal, transaction=db)
+            self._unfinished_id = None
+        elif self.memory:
+            finish_report = getattr(self.memory, 'finish_report', None)
             if finish_report is None:
                 self.memory.finish_task(answer, status)
             else:
