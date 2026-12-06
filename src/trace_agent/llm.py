@@ -4,7 +4,10 @@ from copy import deepcopy
 from dataclasses import dataclass
 from typing import Any, Protocol
 
+from httpx import Client as HttpClient
 from openai import OpenAI
+
+from .context import ContextBudget
 
 
 class ModelClient(Protocol):
@@ -39,6 +42,7 @@ class ModelMessage:
     content: str | None = None
     tool_calls: tuple[ModelToolCall, ...] = ()
     usage: ModelUsage | None = None
+    output_truncated: bool = False
 
     def model_dump(self, exclude_none: bool = True) -> dict[str, Any]:
         result: dict[str, Any] = {"role": "assistant"}
@@ -96,22 +100,34 @@ class OpenAIModelClient:
         base_url: str | None = None,
         timeout: float = 90.0,
         max_retries: int = 2,
+        context_budget: ContextBudget = ContextBudget(),
+        http_client: HttpClient | None = None,
     ) -> None:
         self.client = OpenAI(
             api_key=api_key,
             base_url=base_url,
             timeout=timeout,
             max_retries=max_retries,
+            http_client=http_client,
         )
         self.model = model
+        self.context_budget = context_budget
 
     def complete(self, messages: list[dict[str, Any]], tools: list[dict[str, Any]]) -> ModelMessage:
-        response = self.client.chat.completions.create(
-            model=self.model,
-            messages=messages,
-            tools=tools,
-            tool_choice="auto",
-        )
+        try:
+            response = self.client.chat.completions.create(
+                model=self.model,
+                messages=messages,
+                tools=tools,
+                tool_choice="auto",
+                max_completion_tokens=self.context_budget.output,
+            )
+        except Exception as exc:
+            # Gateway diagnostics can echo a key, a request body or headers. Only expose
+            # the exception type and numeric status to the session, trace and memory.
+            status = getattr(exc, 'status_code', None)
+            detail = f'HTTP {status}' if type(status) is int else type(exc).__name__
+            raise RuntimeError(f'Model gateway request failed ({detail})') from None
         message = response.choices[0].message
         calls = []
         for call in message.tool_calls or ():
@@ -123,6 +139,7 @@ class OpenAIModelClient:
         usage = response.usage
         return ModelMessage(
             content=message.content,
+            output_truncated=getattr(response.choices[0], "finish_reason", None) == "length",
             tool_calls=tuple(calls),
             usage=ModelUsage(usage.prompt_tokens, usage.completion_tokens, usage.total_tokens)
             if usage is not None else None,

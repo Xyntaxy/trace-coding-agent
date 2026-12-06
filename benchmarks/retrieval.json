@@ -1,0 +1,21 @@
+{
+  "version": 1,
+  "split": "held_out",
+  "rows": [
+    ["parser", "net/frame.py", "reader", "packet entry location=net/frame.py", "unpack_header"],
+    ["simulator", "sim/frame.py", "sim", "simulated packet entry location=sim/frame.py", "unpack_header"],
+    ["queue", "asyncq/drain.py", "flusher", "batch queue location=asyncq/drain.py", "flush_batch"],
+    ["metric", "ops/gauge.py", "gauge", "metrics location=ops/gauge.py", "queue_depth"],
+    ["retired-queue", "asyncq/drain.py", "obsolete", "batch queue flush_batch location=attic/drain.py", "flush_batch"],
+    ["local-noise", "docs/notes.py", "notes", "packet simulation notes location=docs/notes.py", ""]
+  ],
+  "queries": [
+    ["net/frame.py unpack_header", ["parser"], "net/frame.py"],
+    ["sim/frame.py unpack_header", ["simulator"], "sim/frame.py"],
+    ["flush_batch asyncq/drain.py", ["queue"], "asyncq/drain.py"],
+    ["queue_depth", ["metric"], "ops/gauge.py"],
+    ["islandneedle", [], null]
+  ],
+  "stale": ["old", "retired-queue"],
+  "foreign": ["foreign"]
+}

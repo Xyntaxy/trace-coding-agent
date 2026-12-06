@@ -39,3 +39,37 @@
 **当前可观测**：完整 `TaskReport` 在内存中给出本轮检索的选中条目与 `as_context()` 文本、结构化证据、工具序列和逐步响应 usage；运行 trace 会输出选中条目。现有 SQLite 不记录所有候选、原始 BM25、各项加分、淘汰/去重原因、最终发送 prompt 的逐段开销与摘要映射。`model_usage` 在请求结束后才得到，失败可为 null；不能据此反推记忆本身节约了多少 Token。已有跨任务演示证明能召回，未建立记忆的配对收益基线。
 
 **下一阶段待检验假设**：修正词法方向与时效过滤可改善有效证据的排名；准确记忆可减少相同文件的重复搜索，也可能因注入增加总输入。三项真实收尾任务各从空库开始，不能回答记忆收益问题。实验与分层指标见 [P0.3 实施方案](P03_IMPLEMENTATION_PLAN.md)。本轮四个复现实验仅写仓库外临时库，脚本与读数位于本机实验目录的 `audit.py` 和 `audit/observations.json`，未修改产品代码。
+
+## P0.3 实施后复核（2026-12-04）
+
+本节以已提交的 `50724c8` 为比较基线。以上各节保留开发前事实。P0.2 的订单、计算器、分摊三个真实任务均已通过独立评分，14 次真实请求全部成功。三个任务首次契约检查均通过。真实模型从失败契约恢复和新上下文策略的效果仍待单独实验。[真实验收记录](P02_REAL_MODEL_ACCEPTANCE.md)
+
+| 原源码位置与触发条件 | 原来可观察的影响 | 本轮决定及复现入口 |
+|---|---|---|
+| `session._send` 每步传递整个 `messages`，含上一轮召回、契约、回答和所有工具组 | 连续 12 轮读取不同日志，末段请求峰值 157,065 估算单位。对同一路径反复读取，重复正文按轮重新发送 | 由 `context.build_context` 每步生成请求视图，原历史与报告仍可查阅。`context_replay.py --compare` 分别有重复与无重复的控制组 |
+| `ToolRuntime.read_file/run_command/_change_result` 在返回前截首段 | 相同前缀之后的版本变化不可见，命令最后的失败和源码位置可能丢失，重新运行命令可能产生新的观察 | 超出工具展示范围时保存原 JSON；命令返回首段、诊断及尾段，保留退出码和超时。长行搜索记录原行和原行号。`test_duplicate_read_uses_content_version_even_beyond_tool_prefix` 和 `test_long_log_keeps_diagnostic_and_pages_are_exact_and_scoped` |
+| `session._send` 在同一批调用中途响应取消 | 下轮请求可能缺已声明 ID 的 tool 消息 | 未执行的剩余调用附上明确的取消观察，记录中不增加实际工具执行。每次组装核对一组内 ID 的唯一性和一一对应。`test_cancel_closes_group_without_executing_other_requests` |
+| `MemoryService.retrieve` 返回排名靠前的整条文本，Session 旧消息长期保留 | 单条过长记忆可以挤压主任务，多轮反复注入过时召回 | 每次 `send` 仍检索一次。本轮按需逐条录取，记录选中与超限的排名下标，可与 `TaskReport.memory_evidence` 对齐；下一轮重新检索。`test_memory_admission_preserves_rank_and_expires_previous_injection` |
+| `OpenAIModelClient.complete` 无输出上限，`TaskReport.model_usage` 只在返回后可知 | 在发送前不能判断目标与契约是否放得下，也无法把估算误差归属到具体请求 | 同一预算对象贯通 `Settings`、Provider 和 Session。必要信息超过预算时在本地结束，保留待验收状态。`test_budget_stop_precedes_provider_and_contract_stays_pending` |
+
+### 每步输入及其生命周期
+
+`Settings.from_env → create_session → AgentSession.send → MemoryService.retrieve → build_context → ModelClient.complete → ToolRouter/ContractRun → RuntimeState → 下一次 build_context → TaskReport`。原消息记录与 `ToolExecution` 是观察来源。当前契约及运行状态在构造请求时从调用方契约和 Runtime 重新生成。验收器仍独立读取当前工作区。`clear_context` 清理消息，未完成契约原始目标、尝试次数和 Runtime 文件证据仍在当前 Session 内。[会话实现](../../src/trace_agent/session.py)
+
+- **计量。** `ContextBudget(window, output, margin)` 校验输入余量大于零。默认单步可用 30,464。估算器对紧凑、保留 Unicode 的 JSON 逐 UTF-8 字节计数，每条消息和 schema 列表各加 4，另计请求封装 8。相同方法同时用于预算选择和前后对照。它是未知分词器的保守代理，实际编码、服务端模板和 schema 开销依供应商而异。适配器在请求中传 `max_completion_tokens`，构造注入的 OpenAI client 仍支持离线传输测试。P0.2 的账本有真实 usage，但缺当时完整请求文本，无法据它校准新估算器。
+- **必要项。** 系统规则、原契约目标与当前用户消息、允许文件和验收节点、最新契约失败原因与已用尝试数、累计修改文件、待验证集合及当前/失效证据引用优先。当前最后一个交互组、当前反馈、最近的相关失败工具组也优先。证据引用带文件、哈希、来源轮次/步骤、类型和有效位，完整检查结果仍在原报告里。预算不足返回 `context_budget_exceeded`，该步没有 Provider 调用。
+- **可选项。** 按新到旧尝试本轮历史，其后是本轮召回，再考虑先前会话轮次。容量根据当步已选内容计算。只在需要时缩小工具正文或移出整个历史组，发送顺序恢复为原先时序。保留组的工具参数和 ID 逐字保留。先前尝试、代码观察、旧失败及旧目标都能从历史索引的分页引用取回；当前最新失败直接出现在上下文里。开放任务的早期自然语言要求依赖历史或回读，调用方明确的验收规则应进入 `TaskContract`。
+- **观察与引用。** SHA-256 标识不可变观察，按完整结果区分同路径的版本；源工具已经压缩时，摘要内还含完整原文引用。新工具 `read_observation(ref, offset=0, length=1000)` 返回原 JSON 的字符页、下一偏移，单页最多 4,000 字符。引用仅在本 ToolRuntime 的登记集合里解析。默认私有系统临时目录按需建立，路径可从 `session.observations.directory` 获得。普通工具保留原有搜索结果数等工作上限。已展示内容、原观察与模型实际输入分别计量。分页不重新执行命令，也不修改当前工作区。[工具](../../src/trace_agent/tools.py)、[观察存储](../../src/trace_agent/observations.py)
+- **报告。** `context_steps` 用 `step` 与 `model_usage` 关联。`by_source` 给出 schema、固定封装、系统、任务、契约、状态、反馈、工具参数消息、工具结果、历史和记忆估算。`retained`、`omitted_groups`、`tool_views`、`injected`、`omitted_memories` 说明选择。工具视图含位置、哈希、原始/工具返回/可见字节与原因。估算与已知 `actual_prompt_tokens` 分列，并记录有符号误差；缺失值为 null。`sent` 表示调用了 Provider 接口，无法反映 SDK 内部重试次数。元数据不含提示原文、凭据、代码或日志摘录。调用方主动读取的完整报告和归档含工作区内容，应按项目数据管理。[预算选择](../../src/trace_agent/context.py)、[报告](../../src/trace_agent/runtime.py)
+
+### 仍有的边界
+
+输入窗口有界；Session 仍保留完整历史和分步清单，构造请求时扫描历史。长期进程的 RAM、按内容寻址的临时文件总量、子进程捕获 stdout 的峰值均未设全局上限。归档没有 TTL、跨重启授权索引或 Checkpoint。保留最近失败和按需回读可以追踪证据，真实模型能否主动读对页面仍待验证。硬性窗口过小或单组工具参数特别大时会明确停止。协议检查会报告已经损坏的历史，不能自动修复任意外部注入的消息。真实供应商对输出参数的支持和估算偏差须逐线路检验。
+
+Memory 的节点写入、边、BM25 方向、同库项目路径大小写和文件变化后历史 `verified` 的含义仍以本报告前半部为准。本轮只改变从检索排名到实际请求的选择、元数据日志以及上下文异常结束时 L0 的收尾。没有迁移已有 SQLite 数据。下一阶段先解决项目隔离和证据资格，再比较排序与跨会话收益。[P0.4 计划](P03_IMPLEMENTATION_PLAN.md)
+
+### 检查点增量复核
+
+继承 `b4a80c1` 上的 P0.3 工作区后，实测发现两处边界问题。第一，诊断摘录原先从匹配行的开头截取。编译器在同一长行的中段写出 `src/parser.py:248: error expected int` 时，首段、所谓诊断段和尾段都可能没有该位置。现在以匹配位置为中心，保留其前面的路径及后面的原因，原文仍可按引用回读。第二，Chat Completions SDK 异常正文可能包含网关回显的凭据。原路径将正文带入模型错误、后续历史和记忆。适配器现在只导出异常类型或数值 HTTP 状态。用合成凭据检查了 trace、历史、序列化报告和 SQLite。完整工作区观察和用户主动提供的文件内容仍属原始证据，其保管范围见上节。
+
+Memory 入参使用 `RecallCandidate(text, node_id, source_ids)`，由原有 `as_context()` 和 `as_evidence()` 构造。选入整条时保留原文本；超限时，对有 L0 来源的候选尝试放入带节点、最多三个来源 ID 和不可变分页引用的摘录，连摘录也放不下就记录 `omitted_budget`。缺少可追溯来源的超长兼容项沿用原有跳过逻辑。`context_steps.memory_views` 逐候选提供 rank、节点/来源 ID、支出和处理结果，可以回查原报告的 `memory_evidence`。这里的候选是检索器返回的有序结果，SQL 原始候选池与 BM25 排序权重仍属 P0.4。新回归用真实的临时 SQLite 库写入、召回并分页还原长 L3 记录，核对来源均为 L0。

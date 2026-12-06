@@ -4,6 +4,9 @@ import argparse
 import json
 from pathlib import Path
 import sys
+import signal
+
+from .checkpoint import CheckpointError, Journal, Paused
 from collections.abc import Callable
 
 from .acceptance import TaskContract
@@ -23,6 +26,13 @@ def build_parser() -> argparse.ArgumentParser:
         help="Memory mode: disabled, L0 trace only, or hierarchical retrieval",
     )
     parser.add_argument("--contract", type=Path, help="Caller-owned task contract JSON for a positional task")
+    commands = parser.add_mutually_exclusive_group()
+    commands.add_argument('--checkpoint', metavar='ID', help='Run a durable task. Ctrl-C pauses at a model-step boundary')
+    commands.add_argument('--resume', metavar='ID', help='Continue a durable task under its saved contract and budget')
+    commands.add_argument('--cancel-checkpoint', metavar='ID', help='Close a stopped task after reviewing its effects')
+    commands.add_argument('--inspect-checkpoint', metavar='ID', help='Show durable status without loading a provider')
+    commands.add_argument('--prune-checkpoint', metavar='ID', help='Preview removal of one terminal checkpoint')
+    parser.add_argument('--apply', action='store_true', help='Apply the explicitly scoped terminal checkpoint prune')
     parser.add_argument("--memory-db", help="Optional SQLite memory database path")
     parser.add_argument(
         "--interface",
@@ -67,6 +77,23 @@ def main() -> None:
     args = build_parser().parse_args()
     if args.task is not None and args.interface == "web":
         build_parser().error("a positional task cannot be combined with --interface web")
+    if args.apply and not args.prune_checkpoint:
+        build_parser().error('--apply requires --prune-checkpoint')
+    if args.checkpoint and not args.task:
+        build_parser().error('--checkpoint requires a positional task')
+    if (args.resume or args.inspect_checkpoint or args.prune_checkpoint or args.cancel_checkpoint) and (args.task or args.contract or args.interface=='web'):
+        build_parser().error('checkpoint operations take their task and contract from the checkpoint')
+    if args.inspect_checkpoint or args.prune_checkpoint or args.cancel_checkpoint:
+        journal = Journal(args.workspace, args.inspect_checkpoint or args.prune_checkpoint or args.cancel_checkpoint)
+        try:
+            if args.cancel_checkpoint:
+                info = journal.cancel()
+            else:
+                info = journal.inspect() if args.inspect_checkpoint else journal.prune(args.apply)
+            print(json.dumps(info, indent=2))
+        except CheckpointError as exc:
+            build_parser().exit(1, str(exc)+'\n')
+        return
     contract = None
     if args.contract:
         if not args.task:
@@ -76,21 +103,35 @@ def main() -> None:
         except (OSError, TypeError, ValueError) as exc:
             build_parser().error(f"invalid contract: {exc}")
     interface = args.interface
-    if args.task is None and interface == "choose":
+    if args.task is None and not args.resume and interface == "choose":
         interface = choose_interface()
     session = create_session(
         args.workspace,
         args.max_steps,
         args.memory,
         args.memory_db,
+        **({'checkpointed': True} if args.resume or args.checkpoint else {}),
     )
-    if args.task is None:
+    if args.task is None and not args.resume:
         if interface == "web":
             from .ui import serve
 
             raise SystemExit(serve(session, args.host, args.port))
         raise SystemExit(ChatREPL(session).run())
-    result = session.send(args.task, contract=contract)
+    if args.resume or args.checkpoint:
+        previous = signal.signal(signal.SIGINT, lambda *_: session.request_pause())
+        try:
+            result = session.resume(args.resume) if args.resume else session.send(args.task, contract=contract, checkpoint_id=args.checkpoint)
+        except Paused as exc:
+            print(f'Paused checkpoint {exc}')
+            raise SystemExit(3)
+        except CheckpointError as exc:
+            build_parser().exit(1, str(exc)+'\n')
+        finally:
+            signal.signal(signal.SIGINT, previous)
+    else:
+        result = session.send(args.task, contract=contract)
+    print(result.answer)
     if result.failed:
         raise SystemExit(1)
     raise SystemExit(2 if result.stopped_by_limit else 0)

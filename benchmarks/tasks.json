@@ -1,0 +1,123 @@
+{
+  "version": 1,
+  "budgets": {
+    "model": 6,
+    "tools": 12,
+    "attempts": 2,
+    "wall_seconds": 120
+  },
+  "tasks": {
+    "calculator": {
+      "type": "single_file_repair",
+      "split": "development",
+      "source": "P02_REAL_MODEL_ACCEPTANCE",
+      "version": 1,
+      "goal": "Repair divide(a,b). Return the quotient for int and float operands, including signed values and a zero numerator. Reject booleans and non-numbers with TypeError, and a numeric zero divisor with ZeroDivisionError. Keep tests intact.",
+      "files": {
+        "calculator.py": "def divide(a: float, b: float) -> float:\r\n    \"\"\"Return a divided by b.\"\"\"\r\n    return a * b\r\n\r\n",
+        "test_contract.py": "from calculator import divide\nimport pytest\n\ndef test_negative(): assert divide(-9, 2) == -4.5\ndef test_zero(): assert divide(0, -2) == 0\ndef test_divisor():\n    with pytest.raises(ZeroDivisionError): divide(1, -0.0)\ndef test_types():\n    for a,b in ((True,2), (2,False), ('2',2), (2,None)):\n        with pytest.raises(TypeError): divide(a,b)\n",
+        "calculator_check.py": "from calculator import divide\r\n\r\n\r\ndef test_divide():\r\n    assert divide(6, 2) == 3\r\n\r\n"
+      },
+      "allowed": [
+        "calculator.py"
+      ],
+      "nodes": [
+        "calculator_check.py::test_divide",
+        "test_contract.py::test_negative",
+        "test_contract.py::test_zero",
+        "test_contract.py::test_divisor",
+        "test_contract.py::test_types"
+      ],
+      "hidden_pytest": "import pytest\nfrom calculator import divide\n\ndef test_independent():\n    assert divide(5,-4)==-1.25 and divide(0.0,4)==0\n    for a,b in ((1,True),(False,1),([],2)):\n        with pytest.raises(TypeError): divide(a,b)\n    with pytest.raises(ZeroDivisionError): divide(-8,0)\n"
+    },
+    "order": {
+      "type": "multi_file_repair",
+      "split": "development",
+      "source": "P02_REAL_MODEL_ACCEPTANCE",
+      "version": 1,
+      "goal": "Repair discounted_price and order_total in pricing.py and order.py. Apply a fractional discount to each price, round each line to the nearest cent using decimal half-up, then sum all discounted lines. An empty order totals zero. Preserve the public functions and tests.",
+      "files": {
+        "order.py": "from pricing import discounted_price\n\n\ndef order_total(prices: list[float], discount_rate: float = 0.0) -> float:\n    return round(sum(discounted_price(price, discount_rate) for price in prices[:1]), 2)\n",
+        "test_contract.py": "from order import order_total\nfrom pricing import discounted_price\n\ndef test_half_cent(): assert discounted_price(2.01, 0.5) == 1.01\ndef test_lines(): assert order_total([2.01, 2.01, 0.05], 0.5) == 2.05\ndef test_empty(): assert order_total([], 0.1) == 0\n",
+        "order_check.py": "from order import order_total\r\n\r\n\r\ndef test_order_total_applies_discount_to_every_item():\r\n    assert order_total([100, 50], 0.1) == 135\r\n",
+        "pricing.py": "def discounted_price(price: float, discount_rate: float) -> float:\r\n    \"\"\"Return the price after applying a decimal discount rate.\"\"\"\r\n    return round(price + price * discount_rate, 2)\r\n",
+        "pricing_check.py": "from pricing import discounted_price\r\n\r\n\r\ndef test_discounted_price_reduces_price():\r\n    assert discounted_price(100, 0.2) == 80\r\n\r\n\r\ndef test_zero_discount_keeps_price():\r\n    assert discounted_price(49.9, 0) == 49.9\r\n"
+      },
+      "allowed": [
+        "pricing.py",
+        "order.py"
+      ],
+      "nodes": [
+        "order_check.py::test_order_total_applies_discount_to_every_item",
+        "pricing_check.py::test_discounted_price_reduces_price",
+        "pricing_check.py::test_zero_discount_keeps_price",
+        "test_contract.py::test_half_cent",
+        "test_contract.py::test_lines",
+        "test_contract.py::test_empty"
+      ],
+      "hidden_pytest": "from order import order_total\nfrom pricing import discounted_price\n\ndef test_independent():\n    assert discounted_price(0.05,0.5)==0.03\n    assert order_total([0.05,2.01,0.05],0.5)==1.07\n    assert order_total([10,11,12],1)==0\n"
+    },
+    "diagnostics": {
+      "type": "log_localization",
+      "split": "held_out",
+      "source": "P03 dual-version log variant",
+      "version": 1,
+      "goal": "Find the compiler error in each build log. Write answer.txt with the two original diagnostic lines in build order, one per line. Use current file evidence.",
+      "allowed": [
+        "answer.txt"
+      ],
+      "files": {
+        "answer.txt": ""
+      },
+      "logs": [
+        [
+          "build-1.log",
+          180,
+          "compiler.py:37: error missing field"
+        ],
+        [
+          "build-2.log",
+          210,
+          "compiler.py:42: error invalid size"
+        ]
+      ],
+      "expected": "compiler.py:37: error missing field\ncompiler.py:42: error invalid size"
+    },
+    "registry-stable": {
+      "type": "cross_session",
+      "split": "development",
+      "source": "d115a7e:scripts/memory_replay.py longitudinal",
+      "version": 1,
+      "goal": "Read the current registry.py, or use current evidence from project memory. Copy the contents of the registered data file to answer.txt.",
+      "allowed": [
+        "answer.txt"
+      ],
+      "files": {
+        "registry.py": "# location=old.txt",
+        "old.txt": "one",
+        "new.txt": "two",
+        "answer.txt": ""
+      },
+      "history": "producer installed # location=old.txt in registry.py",
+      "expected": "one"
+    },
+    "registry-changed": {
+      "type": "cross_session",
+      "split": "development",
+      "source": "d115a7e:scripts/memory_replay.py longitudinal",
+      "version": 1,
+      "goal": "Read the current registry.py, or use current evidence from project memory. Copy the contents of the registered data file to answer.txt.",
+      "allowed": [
+        "answer.txt"
+      ],
+      "files": {
+        "registry.py": "# location=new.txt",
+        "old.txt": "one",
+        "new.txt": "two",
+        "answer.txt": ""
+      },
+      "history": "producer installed # location=old.txt in registry.py",
+      "expected": "two"
+    }
+  }
+}

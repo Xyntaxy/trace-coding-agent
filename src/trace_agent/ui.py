@@ -12,6 +12,7 @@ from typing import Any
 from urllib.parse import parse_qs, urlparse
 
 from .bootstrap import create_session
+from .checkpoint import CheckpointError, Journal, Paused
 from .session import AgentSession
 
 
@@ -64,6 +65,7 @@ class AgentWebApp:
                 "max_steps": self.session.max_steps,
                 "closed": self.session.closed,
                 "running": self.running,
+                "checkpoint_id": getattr(self.session, "checkpoint_id", None),
             },
             "tools": list(self.session.router.tool_names),
             "memory": {
@@ -83,13 +85,29 @@ class AgentWebApp:
             "reports": [item.to_dict() for item in self.session.reports()],
         }
 
-    def send(self, task: str) -> dict[str, Any]:
+    def send(self, task: str, checkpoint_id=None) -> dict[str, Any]:
         if not isinstance(task, str) or not task.strip():
             raise ValueError("task must not be empty")
         with self.lock:
             self.running = True
             try:
-                self.session.send(task.strip())
+                if checkpoint_id is None:
+                    self.session.send(task.strip())
+                else:
+                    self.session.send(task.strip(), checkpoint_id=checkpoint_id)
+            except Paused:
+                pass
+            finally:
+                self.running = False
+            return self.state()
+
+    def resume(self, checkpoint_id):
+        with self.lock:
+            self.running = True
+            try:
+                self.session.resume(checkpoint_id)
+            except Paused:
+                pass
             finally:
                 self.running = False
             return self.state()
@@ -131,6 +149,9 @@ def make_handler(app: AgentWebApp):
             path = parsed.path
             if path == "/api/state":
                 self._json(HTTPStatus.OK, app.state())
+            elif path == '/api/checkpoint':
+                task_id = parse_qs(parsed.query).get('id', [''])[0]
+                self._call(lambda: Journal(app.session.router.runtime.workspace,task_id).inspect())
             elif path == "/api/diff":
                 self._call(app.diff)
             elif path == "/api/events":
@@ -152,13 +173,20 @@ def make_handler(app: AgentWebApp):
             if path == "/api/cancel":
                 self._json(HTTPStatus.OK, app.cancel())
                 return
-            if path != "/api/send":
+            if path == '/api/pause':
+                self._json(HTTPStatus.OK, {'requested':app.session.request_pause()})
+                return
+            if path not in {"/api/send", "/api/resume"}:
                 self._json(HTTPStatus.NOT_FOUND, {"error": "not found"})
                 return
             try:
                 length = int(self.headers.get("Content-Length", "0"))
                 body = json.loads(self.rfile.read(length) or b"{}")
-                self._json(HTTPStatus.OK, app.send(body.get("task", "")))
+                state = (app.resume(body.get('checkpoint_id')) if path == '/api/resume'
+                         else app.send(body.get('task',''),body.get('checkpoint_id')))
+                self._json(HTTPStatus.OK,state)
+            except CheckpointError as exc:
+                self._json(HTTPStatus.CONFLICT, {"error": str(exc)})
             except (ValueError, json.JSONDecodeError) as exc:
                 self._json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
             except Exception as exc:

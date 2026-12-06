@@ -16,6 +16,7 @@ def create_session(
     memory_mode: str = "full",
     memory_db: str | Path | None = None,
     trace: Callable[[str], None] = print,
+    *, checkpointed: bool = False,
 ) -> AgentSession:
     settings = Settings.from_env(workspace, max_steps)
     runtime = ToolRuntime(
@@ -28,7 +29,8 @@ def create_session(
         settings.model,
         settings.base_url,
         timeout=settings.api_timeout,
-        max_retries=settings.api_max_retries,
+        max_retries=0 if checkpointed else settings.api_max_retries,
+        context_budget=settings.context_budget,
     )
     memory = None
     if memory_mode != "off":
@@ -40,6 +42,8 @@ def create_session(
                 trace=trace,
             )
         except Exception as exc:
+            if checkpointed:
+                raise
             trace(f"[MEMORY WARNING] memory initialization failed; continuing without memory: {exc}")
     return AgentSession(
         client,

@@ -1,0 +1,13 @@
+{
+  "version": 1,
+  "base_url": "http://127.0.0.1:3425/v1",
+  "model": "volcengine/doubao-seed-2.1-lite",
+  "owner": "volcengine",
+  "trials": [["diagnostics", "full_history"], ["diagnostics", "budget_context"], ["registry-changed", "memory_on"], ["registry-changed", "memory_off"]],
+  "posts_per_arm": 6,
+  "posts_total": 24,
+  "estimated_input_limit_per_post": 16000,
+  "output_limit_per_post": 512,
+  "warmup_posts": 0,
+  "initialization_posts": 0
+}
