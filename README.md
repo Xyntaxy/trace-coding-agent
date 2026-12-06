@@ -1,10 +1,9 @@
 # Trace Coding Agent
 一个运行在本地代码工作区中的编程智能体，具备自主工具调用、修改后强制验证，以及可回溯到原始执行证据的 L0–L3 分层记忆。
 
-## 工程化升级与离线学习
+## 实现与验收
 
-本轮保留原 Runtime、分层记忆和 Verification Gate，增加统一 Provider 消息与确定性 Mock。
-当前实现、已知缺陷和后续范围见：
+运行时支持调用方指定的 Task Contract、按预算构建模型上下文、按源码版本核查历史记忆，以及从单个未结束轮次的 Checkpoint 恢复。P0.1、P0.2 已通过真实模型代码修复验收。P0.3–P0.6 的机制对照使用离线脚本；上下文和记忆对真实模型用量及任务表现的影响、首次契约失败后的自主修复仍待配对实验。详见[阶段评测与能力边界](docs/analysis/P06_EVALUATION.md)。
 
 - [源码审查与模块对照](docs/analysis/CURRENT_AUDIT.md)
 - [参考源码与复用判断](docs/analysis/REFERENCE_COMPARISON.md)
@@ -22,9 +21,6 @@ python examples/mock_provider_demo.py
 
 例子使用临时工作区，经历文件写入、提前完成被门禁拦截、Python 语法检查、最终报告，
 同时记录 SQLite 记忆。它验证本地执行机制；真实模型能力需独立评测。
-
-GitHub：https://github.com/Xyntaxy/trace-coding-agent
-一个运行在本地代码工作区中的编程智能体，具备自主工具调用、修改后强制验证，以及可回溯到原始执行证据的 L0–L3 分层记忆。
 
 项目没有使用 LangChain、LlamaIndex、OpenAI Agents SDK 或 AutoGen 等 Agent 框架。Agent Loop、Session 上下文、Tool Router、运行时约束、任务报告和记忆构建均在仓库内实现；模型通过 OpenAI-compatible Tool Calling 接口参与推理，本地 Runtime 负责真正的文件访问、代码修改和命令执行。
 
@@ -60,7 +56,7 @@ Trace Coding Agent 接收一项自然语言编程任务，在指定的本地 Wor
 | 多轮 Session | 同一进程保存用户、Assistant、Tool Call 和 Tool Result | 可以自然追问“刚才修改了什么” |
 | 跨 Session 记忆 | SQLite + FTS5/BM25 + L0–L3 图关系 | 新 Session 可以召回此前经过验证的项目事实 |
 | 证据回溯 | `DERIVED_FROM`、`SUMMARIZES`、`VERIFIES` 等关系边 | 高层结论可以展开到原始工具结果 |
-| 本地安全边界 | Workspace 路径隔离、超时、输出截断、保留目录保护 | 工具无法越界访问或直接读取记忆数据库 |
+| 本地安全边界 | Workspace 路径隔离、超时、输出截断、保留目录保护 | 文件工具限制访问路径；Shell 子进程使用当前 OS 用户权限 |
 | 过程可视化 | Web UI 实时轮询执行事件和结构化报告 | 实时步骤、工具参数、耗时、Diff 和记忆来源同屏显示 |
 | 可重复演示 | 固定错误样例、独立 Git 基线和环境检查脚本 | 每次从 `2 failed, 1 passed` 的相同状态开始 |
 
@@ -104,7 +100,7 @@ flowchart LR
 
 ### 2. 修改后验证门控
 
-`write_file` 或 `replace_text` 成功后，当前任务进入“待验证”状态。如果模型直接宣布完成，Runtime 会要求它继续运行测试、构建、Lint、类型检查或相关程序。只有真实命令成功后，本轮修改才会被标记为已验证。
+`write_file` 或 `replace_text` 成功后，当前任务进入“待验证”状态。如果模型直接宣布完成，开放门禁会要求它运行可识别的验证命令。针对已改文件的语法检查可以满足该门禁。调用方指定 Task Contract 时，运行时会独立检查允许修改的范围、固定验收条件及当前文件指纹。
 
 验证关系精确指向本轮代码变更：
 
@@ -182,7 +178,7 @@ flowchart TB
 要求 Python 3.11 或更高版本。
 
 ```powershell
-git clone https://github.com/mitbff/trace-coding-agent.git
+git clone https://github.com/Xyntaxy/trace-coding-agent.git
 cd trace-coding-agent
 python -m venv .venv
 .\.venv\Scripts\Activate.ps1
@@ -313,6 +309,15 @@ python -m pytest -q
 
 测试覆盖工具读写和路径边界、Agent Loop、修改后验证、Session 多轮上下文、任务报告、Web API、L0–L3 构建、项目隔离、失败证据隔离、跨任务检索和来源图回溯。
 
+在 Ubuntu 的开发环境中，可从仓库根目录运行五组离线对照。需要完整 Git 历史和区分大小写的临时文件系统；结果写入仓库外的新目录。
+
+```bash
+run=$(mktemp -d)
+PYTHONPATH=src python scripts/evaluate.py offline --output "$run/results"
+```
+
+逐项结果保存在 `results.jsonl` 和 `results.csv`，按策略的汇总保存在 `summary.json`。离线运行无需模型凭据。
+
 ## 上下文预算与离线回放
 
 对每条模型线路可设 `TRACE_CONTEXT_WINDOW`（默认 32768）、`TRACE_MAX_OUTPUT_TOKENS`（2048）和 `TRACE_CONTEXT_MARGIN`（256）。窗口减去输出预留和安全余量即单次输入上限。默认值是本地运行配置，请按所用模型的实际限制设置。Chat Completions 请求使用 `max_completion_tokens`。
@@ -327,7 +332,7 @@ trace-coding-agent/
 │  ├─ agent.py          # Agent Loop 与运行状态
 │  ├─ session.py        # 多轮 Session 与 TaskReport
 │  ├─ tools.py          # 本地工具和 Workspace 边界
-│  ├─ memory.py         # L0–L3 构建、检索与图回溯
+│  ├─ memory/           # L0–L3 构建、检索与图回溯
 │  ├─ cli.py            # CLI 与终端 REPL
 │  ├─ ui.py             # 本地 Web 服务
 │  └─ web/              # Web UI 静态资源
