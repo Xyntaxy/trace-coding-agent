@@ -219,14 +219,7 @@ Web UI 和 Terminal REPL 是同一个 Agent 的两种入口：
 trace-agent --interface web --workspace .\workspace --memory full
 ```
 
-服务默认只监听 `127.0.0.1`，终端会输出浏览器访问地址。页面提供：
-
-- 多轮任务对话与历史 TaskReport；
-- 实时模型步骤、Tool Call 和 Tool Result；
-- 工具参数、执行耗时与错误信息；
-- 分层记忆召回及 L0 来源链；
-- 本轮文件 Diff、Workspace 总 Diff 和验证状态；
-- 任务协作式取消。
+服务默认监听 `127.0.0.1:8765`。左栏选择工作区、Session 和历史任务，中栏提交任务，右栏按轮查看执行轨迹、Context、Memory、独立验收和 Checkpoint。主工作区可用 `--evaluation-dir` 浏览已有离线或真实模型归档。命名 pytest 契约及可选 Checkpoint ID 在输入框下方设置。DocGuard 浏览器演示使用本地 Mock 和真实 pytest。[操作与复现](docs/INTERACTIVE_WORKFLOW.md)
 
 ### Terminal REPL
 
@@ -344,7 +337,7 @@ trace-coding-agent/
 
 ## 当前边界
 
-- 当前面向单项目、单任务串行执行；
+- Studio 可切换启动者指定的工作区与多个 Session，同一服务内每个工作区同时执行一个任务；
 - L1–L3 采用确定性规则构建，尚未进行复杂代码语义抽取；
 - FTS5/BM25 检索权重是可解释基线，尚未在大型任务集上调优；
 - `run_command` 具备固定工作目录、超时和输出限制，但不等同于操作系统级容器沙箱；

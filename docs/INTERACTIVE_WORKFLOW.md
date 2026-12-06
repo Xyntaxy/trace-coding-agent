@@ -12,9 +12,7 @@ trace-agent --workspace .\workspace --memory full
 只输出访问地址，不主动调用或控制浏览器。自动化脚本可使用 `--interface terminal` 或
 `--interface web` 跳过选择。
 
-程序只创建一个 `AgentSession`。同一进程中的所有用户任务共享对话历史，每轮任务单独创建
-`RuntimeState` 和长期记忆任务。这样可以继续讨论上一轮代码，同时避免“待验证”状态和失败
-计数串到下一轮。
+REPL 持有一个 `AgentSession`。Studio 可为同一项目建立多个 Session，或切换启动时指定的工作区。同一 Session 跨轮保留历史、未验证修改及未完成契约。新 Session 使用独立的执行状态，可以检索同项目已持久化的记忆。
 
 ## 一轮任务的执行路径
 
@@ -41,16 +39,33 @@ trace-agent --workspace .\workspace --memory full
 
 ## Web UI 数据流
 
-`trace-agent-ui` 使用 Python 标准库启动仅监听本机的 HTTP 服务。页面通过 `/api/state`、
-`/api/send` 和 `/api/diff` 获取数据。HTTP 适配层只负责序列化，实际任务仍交给
-`AgentSession.send()`。右侧证据面板直接读取 TaskReport，因此展示的工具参数、返回值、Diff 和
-记忆来源与 Agent 实际执行记录一致。页面轮询实时事件接口，任务执行期间逐步显示 Step、Tool
-Call、Tool Result、记忆召回和验证要求。停止按钮设置协作式取消信号；当前模型请求或工具调用
-返回后，Session 在下一安全边界生成 `status=cancelled` 的 TaskReport。
+从项目根目录启动。额外工作区和评测目录均为可选参数，由启动者指定。
 
-Session 保存进程内的 TaskReport 历史。界面可切换任意轮次，并恢复该轮工具调用、耗时、召回
-记忆和文件 Diff。验证状态分为 `verified`、`failed`、`unverified` 与 `not_required`，由实际修改和
-命令结果推导。
+```bash
+trace-agent-ui --workspace ./workspace --studio-workspace /path/to/another/project \
+  --evaluation-dir /path/to/evaluation-run
+```
+
+1. 在左栏选择工作区或新建会话。同一工作区在本服务中同时只执行一个任务。浏览器标签页会记住选中的 Session；刷新或断线后重新读取状态，未完成的 POST 不会自动重发。会话目录和最近 500 个事件保存在服务进程内，超过保留范围时页面显示新的起始序号。
+2. 在输入框下展开「任务契约与持久化」。可选开放门禁、只读契约或固定 pytest 节点。代码修复需逐行输入允许修改的相对文件名和 `file.py::test_name`。需要跨进程恢复时，在发送前填写新的 Checkpoint ID。发送后，实时轨迹显示执行轮次、步骤及工具结果；选择历史任务可查看当轮改动。工作区总 Diff 来自当前 Git 跟踪的未暂存修改。
+3. **Context** 按实际请求展示 `context_steps`、来源估算、Provider 用量、压缩、保留与引用。缺少用量时显示「未提供」。**Memory** 展示当次检索排名、来源核查、筛选决定和实际注入；下方按层分页浏览当前项目的节点、实体与出边。点击「回读」查看 L0 或归档原文。L0 引用受项目约束，普通观察引用受 Session 约束。
+4. **验收** 同屏展示运行结束时的报告和检查时的证据状态。展开尝试可查看命令、输出、文件和指纹。打开面板时及空闲期间约每五秒核查一次，亦可手动刷新。无契约任务可能显示 `completed` 与 `unspecified`。已验收文件变化后，历史报告保留原值，当前状态可变为 `invalidated`。
+5. **Checkpoint** 展示当前工作区的持久化任务、剩余额度和中断游标。运行中可请求暂停，在安全边界生效。用原 Session 或新建空 Session 选择「恢复」。`waiting_review` 显示未知操作和文件变化，需要操作者核查；服务端也会拒绝恢复。换进程后只恢复 P0.5 支持的未结束轮次。检查点列表可手动刷新。
+6. **评测** 从主工作区打开指定运行目录，选择实验组和任务，展开配置、独立评分、计量与关联原始行。优先读取 `results.jsonl`，亦支持 `results.csv` 的标量摘要。聚合来自 `summary.json`。未配置目录时显示空状态。历史 Magpie 结果与离线脚本分别标记。
+
+### DocGuard 浏览器验收
+
+从工程根目录，在已安装 `.[dev]` 的 Python 环境运行。浏览器脚本额外使用 Python Playwright 和 Chromium；可传 `--chrome /path/to/chrome` 使用本机浏览器。也可用 `python -m playwright install chromium` 安装配套浏览器。运行目录须为新目录，位于仓库外。若已有 P0.6 结果，将其目录传入 `--evaluation-dir` 可同时检查仪表盘。
+
+```bash
+python -m pip install playwright
+export PYTHONPATH="$PWD/src" PYTHONDONTWRITEBYTECODE=1
+run=$(mktemp -d)
+python scripts/studio_smoke.py --output "$run/docguard-run" --chrome /usr/bin/google-chrome
+python -m pytest -q --basetemp "$run/tests" -o "cache_dir=$run/cache"
+```
+
+脚本从 `examples/doc_guard_demo` 复制历史故障夹具至独立工作区，枚举原始检查，驱动 Chromium 填写契约、发送任务、切换 Session、回读来源并断线重连。`browser.json` 与 PNG 位于 `--output` 目录；同目录的 SQLite、签名材料和工作副本仅供本地核查。
 
 ## 结构化结果
 

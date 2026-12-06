@@ -3,18 +3,20 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width,initial-scale=1">
-  <title>Trace Coding Agent</title>
+  <title>Trace Coding Agent · Studio</title>
   <link rel="stylesheet" href="/style.css">
   <link rel="stylesheet" href="/activity.css">
   <link rel="stylesheet" href="/theme.css">
+  <link rel="stylesheet" href="/studio.css">
 </head>
 <body>
   <header>
-    <div><span class="mark">T</span><strong>Trace Coding Agent</strong></div>
-    <span id="health" class="pill">LOCAL SESSION</span>
+    <div><span class="mark">T</span><strong>Trace Coding Agent</strong><span class="studio-name">Studio</span></div>
+    <span id="health" class="pill">正在连接</span>
   </header>
   <main>
     <aside>
+      <section><h2>工作区与会话</h2><label>工作区<select id="workspace-choice"></select></label><label>会话<select id="session-choice"></select></label><button type="button" id="new-session" class="ghost">新建会话</button></section>
       <section><h2>会话状态</h2><div id="session" class="facts"></div></section>
       <section><h2>可用工具</h2><div id="tools" class="tags"></div></section>
       <section><h2>记忆配置</h2><div id="memory" class="facts"></div></section>
@@ -34,18 +36,23 @@
       <div id="conversation" class="conversation"></div>
       <form id="composer">
         <textarea id="task" rows="3" placeholder="描述一个编程任务。Agent 将读取、修改并验证 Workspace 中的代码。"></textarea>
-        <div class="compose-row"><span id="run-state">Enter 换行 · Ctrl+Enter 发送</span><div><button type="button" id="cancel" class="danger" disabled>停止任务</button><button id="send">发送任务</button></div></div>
+        <details id="options"><summary>任务契约与持久化</summary><label>验收条件<select id="contract-kind"><option value="">开放门禁</option><option value="read_only">只读契约</option><option value="code">固定 pytest 验收</option></select></label><div id="pytest-fields" hidden><label>允许修改的相对路径（每行一个）<textarea rows="2" id="allowed"></textarea></label><label>pytest 节点 ID（每行一个）<textarea rows="2" id="nodes"></textarea></label></div><label>Checkpoint ID（可选）<input id="checkpoint-id" maxlength="80" placeholder="docguard-repair"></label></details>
+        <div id="notice" role="status"></div><div class="compose-row"><span id="run-state">Enter 换行 · Ctrl+Enter 发送</span><div><button type="button" id="cancel" class="danger" disabled>停止任务</button><button id="send">发送任务</button></div></div>
       </form>
     </div>
-    <aside class="evidence">
-      <section><h2>实时执行</h2><div id="activity" class="activity"><div class="empty">等待任务</div></div></section>
+    <aside class="evidence"><nav id="inspector-tabs" aria-label="任务检查器">
+        <button data-panel="trace">执行轨迹</button><button data-panel="context">Context</button><button data-panel="memory">Memory</button><button data-panel="verification">验收</button><button data-panel="checkpoints">Checkpoint</button><button data-panel="evaluation">评测</button></nav>
+      <div id="trace-panel">
+      <section><div class="title-row"><h2>实时执行</h2><label><input type="checkbox" id="filter-events"> 仅所选轮次</label></div><div id="activity" class="activity"><div class="empty">等待任务</div></div></section>
       <section><h2>任务报告</h2><div id="report" class="empty">完成任务后显示</div></section>
       <section><h2>工具调用</h2><div id="calls" class="empty">暂无工具调用</div></section>
       <section><h2>分层记忆证据</h2><div id="memories" class="empty">暂无召回记忆</div></section>
       <section><h2>本轮文件变更</h2><div id="file-diffs" class="empty">暂无文件变更</div></section>
       <section><div class="title-row"><h2>工作区总览</h2><button type="button" id="refresh-diff" class="ghost">刷新</button></div><pre id="diff">暂无改动</pre></section>
+      </div><section id="inspector" hidden></section>
     </aside>
   </main>
   <script src="/app.js"></script>
+  <script src="/studio.js"></script>
 </body>
 </html>

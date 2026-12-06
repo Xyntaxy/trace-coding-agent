@@ -1,5 +1,24 @@
 # TraceAgent 增量架构设计
 
+## P1.0 Studio 实际调用链
+
+`trace-agent --interface web` 与 `trace-agent-ui` 共享启动入口。标准库 HTTP 处理器通过 `Studio` 定位允许的工作区和稳定的浏览器会话句柄，`AgentWebApp` 将发送、暂停、取消和恢复委托给 `AgentSession`。同工作区共享进程内执行锁；恢复仍需通过 `Journal` 的独立写锁、身份、证据、契约与预算检查。一个项目可有多个 Session，每个 Session 可有多轮任务；只有显式指定 ID 的轮次产生 Checkpoint。恢复保留底层 Session ID，同时继续使用当前页面句柄。
+
+| 读取接口 | 来源和语义 |
+|---|---|
+| `sessions`、`state?view=studio`、`report?turn=N` | 进程中的会话目录、轻量历史索引和按需读取的 TaskReport。原 `state` 仍支持完整报告 |
+| `events?after=N`、`diff` | 每会话单调序号、轮次、步骤和运行状态；缺口与超前游标均可重同步。当前工作区 Diff 经 ToolRouter 读取 |
+| `memory?layer=L0&offset=N`、`observation?ref=…&offset=N` | 固定项目 ID 约束 SQLite 节点、实体和关系；复用 ObservationStore 的 Session 引用和 MemoryService 的项目 L0 读取器 |
+| `verification?turn=N` | 将独立验收及文件级证据与实时工作区指纹、Runtime 已知的失效记录核对，保留报告历史 |
+| `checkpoints`、`checkpoint?id=…`、`resume` | `Journal.inspect()` 展示记录期限、额度、未知副作用和工作区变化；POST `resume` 由核心执行恢复 |
+| `evaluation`、`evaluation?row=N` | 读取启动者指定的单个运行目录。原始行由结果索引中的路径、任务和策略定位 |
+
+HTTP 使用同源检查、JSON 请求边界、静态资源白名单、CSP 和文本转义。响应过滤配置的 Provider 凭据、常见认证字段和私有推理字段；原文分页前先检查整段内容。服务用于同一受信用户的本地项目。命令和 pytest 使用宿主用户权限；检索隔离不能保护宿主免受项目代码读取。通用会话恢复、多人鉴权和持久事件回放留待后续阶段。[操作说明](../INTERACTIVE_WORKFLOW.md) · [阶段验证](../analysis/VALIDATION.md)
+
+## 历史设计（P0 初期）
+
+下文保留早期目标和备选技术。当前版本以各阶段实施记录及上面的调用链为准。
+
 ## 第二轮已落实的运行约束
 
 `RuntimeState` 现在在 `AgentSession` 生命周期内保存，不随 `send` 的轮次结束重置。文件内容哈希快照为待验证文件与检查证据建立关联；检查作用域记为 `syntax`、`workspace_tests` 或保守的 `targeted_tests`。报告的 `verification_evidence` 保留仍与当前文件匹配的命令、文件及哈希。`verified` 是检查证据状态，不代表需求验收。不同 Session 不共享内存状态；同一 Session 并发 `send` 被拒绝。`AgentWebApp` 在实例生命周期内单调分配事件 ID，返回 `gap` 和最老可用 ID，便于后续换成持久事件存储。上述进程内状态在重启后不恢复；现有 SQLite schema 不变。后续设计仍需 Checkpoint、工作区跨进程锁和明确的任务验收标准。

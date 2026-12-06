@@ -1,0 +1,175 @@
+.facts {
+  grid-template-columns: minmax(0, 1fr)
+}
+
+.fact {
+  min-width: 0
+}
+
+header .studio-name {
+  color: var(--muted);
+  border-left: 1px solid var(--line);
+  padding-left: 12px;
+  font-size: 14px
+}
+
+main {
+  grid-template-columns: minmax(195px, 15vw) minmax(330px, 1fr) minmax(410px, 37vw)
+}
+
+.conversation {
+  padding: 24px clamp(18px, 4vw, 70px)
+}
+
+.fact span:first-child {
+  flex-shrink: 0
+}
+
+.fact span:last-child {
+  min-width: 0
+}
+
+.evidence nav {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  padding: 10px;
+  position: sticky;
+  top: 0;
+  background: var(--panel);
+  border-bottom: 1px solid var(--line);
+  z-index: 2
+}
+
+nav button,
+.ghost {
+  font-size: 12px
+}
+
+nav button:not(.danger) {
+  background: transparent;
+  color: var(--muted)
+}
+
+nav button[aria-pressed=true] {
+  color: var(--text);
+  background: #3b4759
+}
+
+select,
+input:not([type=checkbox]) {
+  display: block;
+  width: 100%;
+  padding: 6px;
+  background: #171b23;
+  color: var(--text);
+  border: 1px solid var(--line);
+  border-radius: 5px
+}
+
+label {
+  display: block;
+  font-size: 12px;
+  color: var(--muted);
+  margin: 6px 0
+}
+
+#options {
+  margin: 4px 0;
+  max-height: 35vh;
+  overflow: auto
+}
+
+#options label {
+  padding: 0 8px
+}
+
+#options textarea {
+  min-height: 40px
+}
+
+#notice {
+  color: #e7c190;
+  overflow-wrap: anywhere
+}
+
+#inspector h3 {
+  font-size: 13px;
+  margin: 18px 0 6px
+}
+
+#inspector button {
+  margin: 4px
+}
+
+#inspector .row {
+  padding: 8px 0;
+  border-bottom: 1px solid var(--line);
+  overflow-wrap: anywhere
+}
+
+.activity {
+  min-height: 120px;
+  height: 30vh
+}
+
+.center {
+  min-height: 0
+}
+
+.evidence [hidden] {
+  display: none
+}
+
+#inspector pre {
+  white-space: pre-wrap
+}
+
+.welcome {
+  pointer-events: none
+}
+
+.welcome button {
+  pointer-events: auto
+}
+
+.pill[data-error=true] {
+  color: #f3bd91
+}
+
+#composer textarea {
+  font-family: inherit
+}
+
+@media(max-width:1000px) {
+  main {
+    grid-template-columns: 180px minmax(280px, 1fr) minmax(320px, 40%)
+  }
+
+  main>aside:first-child {
+    display: block
+  }
+}
+
+@media(max-width:800px) {
+  main {
+    display: block;
+    height: auto
+  }
+
+  main>aside:first-child {
+    max-height: 28vh
+  }
+
+  .center {
+    height: 68vh
+  }
+
+  .evidence {
+    min-height: 50vh
+  }
+
+  .welcome {
+    top: 35%
+  }
+}

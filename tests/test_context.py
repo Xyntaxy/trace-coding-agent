@@ -73,6 +73,7 @@ def test_duplicate_read_uses_content_version_even_beyond_tool_prefix(tmp_path):
     r1 = s.send('inspect').report
     assert [v['reason'] for v in r1.context_steps[-1]['tool_views']] == ['repeated', 'full']
     ref = r1.tool_executions[0].result['observation_ref']
+    assert r1.context_steps[-1]['tool_views'][0]['observation_ref'] == ref
     (tmp_path/'a').write_text('x'*13000+'edited')
     s.send('inspect new version')
     step = s.last_report.context_steps[-1]

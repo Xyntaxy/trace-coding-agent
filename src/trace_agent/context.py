@@ -107,7 +107,7 @@ def _preview(message, store, duplicate):
                 summary[key] = result[key][:2] + (result[key][-1:] if len(result[key]) > 2 else [])
     view = {**payload, 'result': summary, 'historical_observation': ref,
             'view': 'repeated' if duplicate else 'excerpt'}
-    return {**message, 'content': compact(view)}
+    return {**message, 'content': compact(view)}, ref
 
 
 def _charges(group):
@@ -131,12 +131,12 @@ def _shrink(group, excess, store):
         # Never truncate the explicit page that the caller just requested.
         if 'next_offset' in _payload(message['content']).get('result', {}):
             continue
-        short = _preview(message, store, False)
+        short, ref = _preview(message, store, False)
         saving = estimate(message) - estimate(short)
         if saving > 0:
             group.messages[j] = short
             excess -= saving
-            info.update(reason='budget_excerpt', visible_bytes=len(short['content'].encode()))
+            info.update(reason='budget_excerpt', observation_ref=ref, visible_bytes=len(short['content'].encode()))
     return excess
 
 
@@ -174,10 +174,10 @@ def build_context(history, user_index, contract, state, memories, schemas, budge
                         sha256=digest, visible_bytes=len(data), reason='full')
             group.tools.append(info)
             if repeated and len(data) > 256:
-                short = _preview(message, store, True)
+                short, ref = _preview(message, store, True)
                 if len(short['content'].encode()) < len(data):
                     group.messages[j] = short
-                    info.update(visible_bytes=len(short['content'].encode()), reason='repeated')
+                    info.update(visible_bytes=len(short['content'].encode()), reason='repeated', observation_ref=ref)
     if latest_failure:
         latest_failure.pinned = True
     if groups:

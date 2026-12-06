@@ -42,6 +42,8 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--host", default="127.0.0.1", help="Web UI host")
     parser.add_argument("--port", type=int, default=8765, help="Web UI port")
+    from .ui import add_studio_options
+    add_studio_options(parser)
     return parser
 
 
@@ -110,13 +112,13 @@ def main() -> None:
         args.max_steps,
         args.memory,
         args.memory_db,
-        **({'checkpointed': True} if args.resume or args.checkpoint else {}),
+        **({'checkpointed': True} if args.resume or args.checkpoint or interface == "web" else {}),
     )
     if args.task is None and not args.resume:
         if interface == "web":
-            from .ui import serve
+            from .ui import serve_configured
 
-            raise SystemExit(serve(session, args.host, args.port))
+            raise SystemExit(serve_configured(session, args))
         raise SystemExit(ChatREPL(session).run())
     if args.resume or args.checkpoint:
         previous = signal.signal(signal.SIGINT, lambda *_: session.request_pause())
